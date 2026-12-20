@@ -1,0 +1,13 @@
+# Dockerfile.steel —— 复用宿主机已编译产物（后端二进制 + 前端 dist）
+# 2026-12-18 B2 改造版：动态警戒线 + 硬约束(投完≥0) + PushBudgetGB 单轮预算 + 先投后清/先清后投
+ARG BASE_IMAGE=docker.m.daocloud.io/library/alpine:3.20.3
+FROM ${BASE_IMAGE}
+ENV TZ=Asia/Shanghai PT_HOST=0.0.0.0 PT_PORT=8080 HOME=/app
+RUN apk add --no-cache ca-certificates tzdata wget
+WORKDIR /app
+COPY dist/pt-tools-linux-amd64 /app/pt-tools
+RUN chmod +x /app/pt-tools && echo -n "pt-tools-steel-build" > /app/.pt-tools-docker
+COPY web/static/dist /app/web/static/dist
+EXPOSE 8080
+ENTRYPOINT ["/app/pt-tools"]
+CMD ["web", "--host", "0.0.0.0", "--port", "8080"]

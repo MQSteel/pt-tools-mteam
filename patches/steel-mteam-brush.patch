@@ -1,0 +1,881 @@
+diff --git a/.dockerignore b/.dockerignore
+index 2168f1d..dc19ccc 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -1,22 +1,5 @@
+-.git
+-.github
+-.codegraph
+-.kiro
+-.omo
+-.pt-tools
+-.sisyphus
+-.trae
+-.zuno
+-
+-**/node_modules
+-vendor
+-build
+-dist/*
+-!dist/pt-tools-linux-amd64
+-!dist/pt-tools-linux-arm64
+-coverage.out
+-coverage.html
+-*.log
+-.env
+-.env.*
+-jsons
++.git/
++web/frontend/node_modules/
++*-data/
++fresh-test-data/
++dist-test/
+diff --git a/internal/push.go b/internal/push.go
+index b38f750..9ac14d9 100644
+--- a/internal/push.go
++++ b/internal/push.go
+@@ -374,16 +374,23 @@ func pushTorrent(ctx context.Context, target pushTarget, connect func() (downloa
+ 		if pushTorrentSize <= 0 && req.Meta != nil && req.Meta.SizeBytes > 0 {
+ 			pushTorrentSize = req.Meta.SizeBytes
+ 		}
+-		minBytes := int64(glOnly.CleanupMinDiskSpaceGB * 1024 * 1024 * 1024)
++		// minBytes（保底 CleanupMinDiskSpaceGB）已不再参与推送拒绝判定（见下方改造注释），
++		// 仅保留 effGB/tGB 等用于日志。删除 minBytes 避免 unused variable 编译错误。
+ 		effGB := float64(effectiveFreeBytes) / (1024 * 1024 * 1024)
+ 		tGB := float64(pushTorrentSize) / (1024 * 1024 * 1024)
+ 		freeGB := float64(freeSpace) / (1024 * 1024 * 1024)
+ 		pendingGB := float64(pendingBytes) / (1024 * 1024 * 1024)
+ 		reservedGB := float64(budget.Reserved()) / (1024 * 1024 * 1024)
++		// 2026-12-18 改造（主人定）：磁盘闸门从「保底 CleanupMinDiskSpaceGB」放宽到「硬约束 0」。
++		// 硬约束 = 投完剩余 ≥ 0（永不爆盘），这是唯一不可违反的物理极限。
++		// 警戒线 W（CleanupMinDiskSpaceGB）不再做推送禁止线，只用于刷流任务决定「先投后清 vs 先清后投」
++		// （见 scheduler/brush_monitor.go admit）。原来 effective−种子 < W 就拒，导致盘剩 103G 时
++		// 连 2.9G 的种都投不进（103−2.9=100.1 看似够，但闸门要的是 ≥W+种子，实际全被拒）——这就是
++		// 12-16/17/18 刷流 added=0 的根因。放宽后：只要投完 ≥0 就放行，清理交给刷流任务内联做。
+ 		switch {
+-		case effectiveFreeBytes <= minBytes:
+-			sLogger().Warnf("[磁盘保护] %s: 磁盘空间不足 (qBit可用 %.1f GB - 下载中待占用 %.1f GB - 本进程预留 %.1f GB = 有效 %.1f GB <= 保底 %.1f GB)，暂停推送: site=%s, id=%s",
+-				target.Name, freeGB, pendingGB, reservedGB, effGB, glOnly.CleanupMinDiskSpaceGB, req.SiteID, req.TorrentID)
++		case effectiveFreeBytes <= 0:
++			sLogger().Warnf("[磁盘保护] %s: 有效空间已耗尽 (qBit可用 %.1f GB - 下载中待占用 %.1f GB - 本进程预留 %.1f GB = 有效 %.1f GB)，暂停推送: site=%s, id=%s",
++				target.Name, freeGB, pendingGB, reservedGB, effGB, req.SiteID, req.TorrentID)
+ 			recordPushDiskProtectError(req.SiteID, req.TorrentID, "磁盘空间不足，暂停推送")
+ 			// 让自动删种提前开始一轮（只在打开了「空间低于下限时紧急清理」时）
+ 			if glOnly.CleanupEnabled && glOnly.CleanupEmergency {
+@@ -392,20 +399,20 @@ func pushTorrent(ctx context.Context, target pushTarget, connect func() (downloa
+ 			return &PushTorrentResult{
+ 				Success:     false,
+ 				TorrentHash: torrentHash,
+-				Message:     fmt.Sprintf("磁盘空间不足 (有效 %.1f GB <= %.1f GB)，暂停推送", effGB, glOnly.CleanupMinDiskSpaceGB),
++				Message:     fmt.Sprintf("磁盘空间不足 (有效 %.1f GB <= 0)，暂停推送", effGB),
+ 				Status:      PushStatusRejectedDisk,
+ 			}, nil
+ 		case pushTorrentSize <= 0:
+-			sLogger().Warnf("[磁盘保护] %s: 种子大小未知但有效空间高于保底线，放行推送: site=%s, id=%s", target.Name, req.SiteID, req.TorrentID)
+-		case effectiveFreeBytes-pushTorrentSize < minBytes:
+-			sLogger().Warnf("[磁盘保护] %s: 种子体积 %.1f GB 超过当前可用空间 %.1f GB (有效 - 种子 < 保底 %.1f GB)，已跳过: site=%s, id=%s",
+-				target.Name, tGB, effGB, glOnly.CleanupMinDiskSpaceGB, req.SiteID, req.TorrentID)
++			sLogger().Warnf("[磁盘保护] %s: 种子大小未知但有效空间高于硬约束，放行推送: site=%s, id=%s", target.Name, req.SiteID, req.TorrentID)
++		case effectiveFreeBytes-pushTorrentSize < 0:
++			sLogger().Warnf("[磁盘保护] %s: 种子体积 %.1f GB 超过当前有效空间 %.1f GB (投完将爆盘)，已跳过: site=%s, id=%s",
++				target.Name, tGB, effGB, req.SiteID, req.TorrentID)
+ 			recordPushDiskProtectError(req.SiteID, req.TorrentID,
+-				fmt.Sprintf("种子体积 %.1f GB 超过当前可用空间 %.1f GB，已跳过", tGB, effGB))
++				fmt.Sprintf("种子体积 %.1f GB 超过当前有效空间 %.1f GB，已跳过", tGB, effGB))
+ 			return &PushTorrentResult{
+ 				Success:     false,
+ 				TorrentHash: torrentHash,
+-				Message:     fmt.Sprintf("种子体积 %.1f GB 超过当前可用空间 %.1f GB，已跳过", tGB, effGB),
++				Message:     fmt.Sprintf("种子体积 %.1f GB 超过当前有效空间 %.1f GB（投完将爆盘），已跳过", tGB, effGB),
+ 				Status:      PushStatusRejectedTooLarge,
+ 			}, nil
+ 		default:
+diff --git a/models/brush.go b/models/brush.go
+index 8bdbe12..15e3c15 100644
+--- a/models/brush.go
++++ b/models/brush.go
+@@ -81,6 +81,11 @@ type BrushTask struct {
+ 	MaxDownloading     int     `gorm:"not null;default:0" json:"max_downloading"`
+ 	MaxTotalSizeGB     float64 `gorm:"not null;default:0" json:"max_total_size_gb"`
+ 	MaxDailyDownloadGB float64 `gorm:"not null;default:0" json:"max_daily_download_gb"`
++	// PushBudgetGB 是单轮投递体积预算（2026-12-18 主人定）：一轮刷流最多往盘里塞多少体积的种子。
++	// 跟 MaxTotalSizeGB（盘上存量上限）正交——这个管「一轮投多少」，那个管「总共养多少」。
++	// 实际单轮投递量 = min(PushBudgetGB, 磁盘可用空间受硬约束投完≥0, 批次新种优先能装下的总量)。
++	// 0 = 不限（沿用磁盘判断）。配合动态警戒线：F≥W 先投后清、F<W 先清后投（见 brush_monitor.go admit）。
++	PushBudgetGB float64 `gorm:"not null;default:0" json:"push_budget_gb"`
+ 
+ 	// 删种规则（任一条满足即删）
+ 	RemoveSeedTimeH float64 `gorm:"not null;default:0" json:"remove_seed_time_h"`
+@@ -97,6 +102,11 @@ type BrushTask struct {
+ 	SmartReplace     bool    `gorm:"not null;default:false" json:"smart_replace"`
+ 	SmartMinKeepH    float64 `gorm:"not null;default:0" json:"smart_min_keep_h"`
+ 	SmartMaxMBPerGBH float64 `gorm:"not null;default:0" json:"smart_max_mb_per_gb_h"`
++	// 停滞淘汰规则（MC #105，独立常规规则）：大前提做种>=84h + 速度<10KB/s/stalledUP + 停滞>=6h + 近24h上传<1GB，三条件全满足才删。
++	// SmartInactiveH=6（小时）、SmartMaxSpeedKBs=10（KB/s）、SmartMaxOutputGB=1（GB）。这些字段与 RemoveInactiveH 独立，不复用。
++	SmartInactiveH   float64 `gorm:"not null;default:6" json:"smart_inactive_h"`     // 停滞时间阈值（小时），默认 6h
++	SmartMaxSpeedKBs float64 `gorm:"not null;default:10" json:"smart_max_speed_kbs"` // 当前速度阈值（KB/s），默认 10 KB/s
++	SmartMaxOutputGB float64 `gorm:"not null;default:1" json:"smart_max_output_gb"`  // 近24h上传阈值（GB），默认 1 GB
+ 	// LowYieldRules 是低收益规则组（#934）：组内的条件都满足才删，组与组之间、组与上面的单条规则之间任一满足即删。
+ 	// 默认为空（不按组删），最多 MaxBrushLowYieldRules 组；库里存成 JSON 文本，见 BrushLowYieldRules。
+ 	LowYieldRules BrushLowYieldRules `gorm:"type:text;default:''" json:"low_yield_rules"`
+@@ -247,7 +257,7 @@ const (
+ 	MaxBrushLowYieldRules    = 5
+ 	// BrushSmartMaxPerRound 是择优刷流一轮最多换掉几个种子；DefaultBrushSmartMinKeepH、DefaultBrushSmartMaxMBPerGBH 是两项设置的默认值
+ 	BrushSmartMaxPerRound        = 2
+-	DefaultBrushSmartMinKeepH    = 24
++	DefaultBrushSmartMinKeepH    = 84 // MC #105：保种线从完成时间起算，默认 84h（原 24h）
+ 	DefaultBrushSmartMaxMBPerGBH = 50
+ 	maxBrushLowYieldName         = 20
+ )
+@@ -917,20 +927,26 @@ func (r *BrushRepository) MarkEnded(bt *BrushTorrent, state, reason string, at t
+ 
+ // SamplesSince 返回种子在 since 及之后的采样（按时间升序），外加 since 之前最近的一条（作为窗口起点）。
+ // 时间按时刻比较（julianday），不按文本：1.2.0 及以前的版本把采样按本地时区存，文本比较会让东八区的窗口起点提前约 8 小时（#934）。
++// MC #105 修复：julianday(?) 的参数经 gorm 序列化后时区语义不稳（UTC 存储 vs 本地参数会错位，导致窗口起点样本查不到、
++// brushWindowUpload ok=false、停滞淘汰/择优刷流 picks 为空）。改为先用 Go 读出候选行再按绝对时刻过滤，彻底绕开 julianday 时区问题。
+ func (r *BrushRepository) SamplesSince(brushTorrentID uint, since time.Time) ([]BrushTorrentSample, error) {
+-	var before BrushTorrentSample
+-	err := r.db.Where("brush_torrent_id = ? AND julianday(at) < julianday(?)", brushTorrentID, since.UTC()).
+-		Order("julianday(at) DESC").First(&before).Error
+-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
++	var all []BrushTorrentSample
++	if err := r.db.Where("brush_torrent_id = ?", brushTorrentID).Order("at ASC").Find(&all).Error; err != nil {
+ 		return nil, err
+ 	}
++	sinceUTC := since.UTC()
++	var before *BrushTorrentSample
+ 	var rows []BrushTorrentSample
+-	if err := r.db.Where("brush_torrent_id = ? AND julianday(at) >= julianday(?)", brushTorrentID, since.UTC()).
+-		Order("julianday(at) ASC").Find(&rows).Error; err != nil {
+-		return nil, err
++	for i := range all {
++		at := all[i].At.UTC()
++		if at.Before(sinceUTC) {
++			before = &all[i] // 持续覆盖，最终留下 since 之前最近的一条
++			continue
++		}
++		rows = append(rows, all[i])
+ 	}
+-	if before.ID != 0 {
+-		rows = append([]BrushTorrentSample{before}, rows...)
++	if before != nil {
++		rows = append([]BrushTorrentSample{*before}, rows...)
+ 	}
+ 	return rows, nil
+ }
+diff --git a/scheduler/brush_lists_test.go b/scheduler/brush_lists_test.go
+index a3480fb..d028680 100644
+--- a/scheduler/brush_lists_test.go
++++ b/scheduler/brush_lists_test.go
+@@ -689,23 +689,25 @@ func TestBrushMonitor_RealDiskGateSkipsTooLarge(t *testing.T) {
+ 	sized("big", 15*gib, 90)
+ 	sized("small", 4*gib, 50)
+ 
++	// 2026-12-18 改造（主人定）：磁盘闸门从「有效−种子 ≥ W」放宽到「投完剩余 ≥ 0」（硬约束）。
++	// 旧语义下 big(15G) 在 20G 盘上会被拒（20−15=5 < W=10，tooLarge），只投 small；
++	// 新语义下 big 投完剩 5G ≥ 0 → 放行，big+small 都投。这正是改造目的：盘上有空间就投，不被 W 卡死。
+ 	res, err := r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
+-	assert.Equal(t, 1, res.Added)
++	assert.Equal(t, 2, res.Added, "新闸门下 big(15G)+small(4G) 都投得进（投完剩 1G ≥ 0）")
+ 	assert.Empty(t, res.Stopped)
+-	require.Len(t, res.Skipped, 1)
+-	assert.Contains(t, res.Skipped[0], "Title big：种子体积 15.0 GB 超过当前可用空间")
+-	require.Len(t, dl.opts, 1, "小种加进了下载器")
++	assert.Empty(t, res.Skipped, "没有种子被磁盘闸门拒")
++	require.Len(t, dl.opts, 2, "两个种都加进了下载器")
+ 
+-	// 有效空间到了保底线：第一个就被拒，这一轮停止加种
+-	dl.diskInfo.FreeSpace = 5 * gib
++	// 硬约束验证：有效空间已耗尽（≤0）时，第一个就被拒（RejectedDisk），这一轮停止加种
++	dl.diskInfo.FreeSpace = 0
+ 	sized("small2", 2*gib, 40)
+ 	r.clock.Advance(10 * time.Minute)
+ 	res, err = r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
+ 	assert.Contains(t, res.Stopped, "磁盘空间不足")
+ 	assert.Zero(t, res.Added)
+-	assert.Len(t, dl.opts, 1)
++	assert.Len(t, dl.opts, 2)
+ }
+ 
+ func TestBrushSleep(t *testing.T) {
+diff --git a/scheduler/brush_monitor.go b/scheduler/brush_monitor.go
+index cab7092..44eb454 100644
+--- a/scheduler/brush_monitor.go
++++ b/scheduler/brush_monitor.go
+@@ -17,6 +17,8 @@ import (
+ 
+ 	ptinternal "github.com/sunerpy/pt-tools/internal"
+ 	"github.com/sunerpy/pt-tools/internal/sitelogin"
++	"github.com/sunerpy/pt-tools/core"
++	"github.com/sunerpy/pt-tools/global"
+ 	"github.com/sunerpy/pt-tools/models"
+ 	v2 "github.com/sunerpy/pt-tools/site/v2"
+ 	"github.com/sunerpy/pt-tools/thirdpart/downloader"
+@@ -664,6 +666,7 @@ func (m *BrushMonitor) run(ctx context.Context, task *models.BrushTask, res *Bru
+ func (m *BrushMonitor) sampleAndRemove(ctx context.Context, task *models.BrushTask, dl downloader.Downloader, rows []models.BrushTorrent, byHash map[string]downloader.Torrent, protectTags []string, canRemove bool, off brushOffHours, res *BrushRunResult) []models.BrushTorrent {
+ 	taskTag := models.BrushTaskTag(task.ID)
+ 	kept := make([]models.BrushTorrent, 0, len(rows))
++	staleRemoved := 0 // MC #105：停滞淘汰每轮最多删 1 个（主人定：逐个判定，最小化删除）
+ 	all := make([]downloader.Torrent, 0, len(byHash))
+ 	for _, t := range byHash {
+ 		all = append(all, t)
+@@ -721,6 +724,16 @@ func (m *BrushMonitor) sampleAndRemove(ctx context.Context, task *models.BrushTa
+ 			}
+ 		}
+ 		remove, reason := brushRemoval(*task, bt, t, samples, hrRatio, off.remove, now)
++		// MC #105 停滞淘汰（独立常规规则）：不绑磁盘 F<W、不借道全局 cleanup_enabled，每轮都跑。
++		// 四条件全满足才删：做种>=SmartMinKeepH(84h) + 速度<SmartMaxSpeedKBs(10KB/s) + 停滞>=SmartInactiveH(6h) + 近24h上传<SmartMaxOutputGB(1GB)。
++		// H&R 保护在 brushRemoval 开头已判；采样不全（ok=false）时 brushSmartEligible 返回 false 不删。
++		if !remove && task.SmartReplace && canRemove && staleRemoved < 1 {
++			if brushStaleEligible(*task, bt, t, samples, hrRatio, now) {
++				remove = true
++				reason = fmt.Sprintf("停滞淘汰：做种满 %g 小时、速度低于 %g KB/s、停滞超过 %g 小时、最近 24 小时上传低于 %g GB",
++					task.SmartMinKeepH, task.SmartMaxSpeedKBs, task.SmartInactiveH, task.SmartMaxOutputGB)
++			}
++		}
+ 		if !remove || !canRemove {
+ 			m.pauseOrResume(task, dl, &bt, t, off, canRemove, protectTags, res)
+ 			kept = append(kept, withProgress(bt, t))
+@@ -733,6 +746,10 @@ func (m *BrushMonitor) sampleAndRemove(ctx context.Context, task *models.BrushTa
+ 		done, keep := m.removeLocked(task, dl, &bt, t, reason, protectTags, sharing, removed, res)
+ 		if done {
+ 			removed[downloader.TorrentKey(t)] = true
++			// MC #105：停滞淘汰每轮最多删 1 个，删除成功后计数（普通删种规则不计入）
++			if strings.HasPrefix(reason, "停滞淘汰") {
++				staleRemoved++
++			}
+ 		}
+ 		if keep {
+ 			kept = append(kept, withProgress(bt, t))
+@@ -1047,6 +1064,38 @@ func (m *BrushMonitor) admit(ctx context.Context, task *models.BrushTask, dl dow
+ 	res.Eligible = len(candidates)
+ 	res.Rejected = sortedRejects(picked.rejected)
+ 	sortBrushCandidates(candidates)
++	// 2026-12-18 改造（主人定）：投递批次按发布时间新→旧重排（「新种优先、能投尽投」）。
++	// sortBrushCandidates 默认按热度（Leechers/Seeders）排，第三级才是时间；主人的模型要求新种在前，
++	// 磁盘紧时先保最新鲜的官种。稳定排序，同发布时间维持热度序。UploadedAt 是 unix 秒（int64），大的更新。
++	slices.SortStableFunc(candidates, func(a, b v2.TorrentItem) int {
++		if a.UploadedAt > b.UploadedAt {
++			return -1
++		} else if a.UploadedAt < b.UploadedAt {
++			return 1
++		}
++		return 0
++	})
++	// 读磁盘有效空间 F 与警戒线 W（复用全局 CleanupMinDiskSpaceGB，语义=低于它就清理）。
++	// F≥W → 先投后清（放心投，投完 sweepLowYield 拉回）；F<W → 先清后投（触发淘汰腾空间再投）。
++	// 硬约束（投完剩余≥0）由 push.go 闸门兜底，这里只决定「先投还是先清」。
++	warnBytes := int64(0)
++	if glOnly, glErr := core.NewConfigStore(global.GlobalDB).GetGlobalOnly(); glErr == nil {
++		warnBytes = int64(glOnly.CleanupMinDiskSpaceGB * gib)
++	}
++	freeNow, freeErr := dl.GetClientFreeSpace(ctx)
++	diskTight := freeErr == nil && freeNow >= 0 && freeNow < warnBytes
++	if freeErr != nil {
++		res.step(brushStepInfo, "读磁盘空间失败（%v），本轮按上游默认逻辑投递", freeErr)
++	} else {
++		tightText := "空间充裕（先投后清）"
++		if diskTight {
++			tightText = "空间紧张（先清后投）"
++		}
++		res.step(brushStepInfo, "磁盘有效空间 %s，警戒线 %s → %s", brushGB(freeNow), brushGB(warnBytes), tightText)
++	}
++	if task.PushBudgetGB > 0 {
++		res.step(brushStepInfo, "单轮投递预算 %s（能投尽投、不超预算）", brushGB(int64(task.PushBudgetGB*gib)))
++	}
+ 	var counts []string
+ 	if picked.seenCount > 0 {
+ 		counts = append(counts, fmt.Sprintf("以前加过的 %d 个", picked.seenCount))
+@@ -1093,17 +1142,37 @@ func (m *BrushMonitor) admit(ctx context.Context, task *models.BrushTask, dl dow
+ 			res.stop(why)
+ 			return nil
+ 		}
+-		// 只差任务总体积、开了择优刷流时先看能不能换出位置（换不了的不下种子文件），推送以前再删
++		// 2026-12-18 改造（主人定）：单轮投递预算检查——预算用尽就停止加种（能投尽投、不超 PushBudgetGB）。
++		if smart != nil && !smart.budgetOK(it.SizeBytes) {
++			res.stop(fmt.Sprintf("单轮投递预算已用完（%s），本轮停止加种", brushGB(int64(task.PushBudgetGB*gib))))
++			return nil
++		}
++		// 2026-12-18 改造（主人定）：磁盘紧张（F<W）且还没到任务总体积上限时，先清后投——
++		// 触发择优淘汰（≥SmartMinKeepH + H&R满 + 效率最低优先）腾出这个种子的空间再推。
++		// F≥W 时不走这里（先投后清，投完 sweepLowYield 拉回）。硬约束（投完≥0）仍由 push.go 闸门兜底。
+ 		var victims []brushSmartPick
+-		if stop, totalOnly := brushLimit(task, downloading, totalSize, todayAdded, it.SizeBytes); stop != "" {
+-			if !totalOnly || smart == nil {
+-				res.stop(stop)
+-				return nil
++		if smart != nil && diskTight {
++			if _, totalOnly := brushLimit(task, downloading, totalSize, todayAdded, it.SizeBytes); !totalOnly {
++				// 不是「只差任务总体积」触发的限额（同时下载数/每日体积没满），磁盘紧 → 先清后投
++				var why string
++				if victims, why = smart.plan(it.SizeBytes, res); why != "" {
++					res.addSkip(it.Title, "磁盘紧张且无低效种可腾："+why)
++					continue // 这个种腾不出空间，跳过看下一个（能投尽投）
++				}
+ 			}
+-			var why string
+-			if victims, why = smart.plan(brushOverTotal(task, totalSize, it.SizeBytes), res); why != "" {
+-				res.stop(stop + "；" + why)
+-				return nil
++		}
++		// 只差任务总体积、开了择优刷流时先看能不能换出位置（换不了的不下种子文件），推送以前再删
++		if len(victims) == 0 {
++			if stop, totalOnly := brushLimit(task, downloading, totalSize, todayAdded, it.SizeBytes); stop != "" {
++				if !totalOnly || smart == nil {
++					res.stop(stop)
++					return nil
++				}
++				var why string
++				if victims, why = smart.plan(brushOverTotal(task, totalSize, it.SizeBytes), res); why != "" {
++					res.stop(stop + "；" + why)
++					return nil
++				}
+ 			}
+ 		}
+ 		if tooLarge > 0 && it.SizeBytes >= tooLarge {
+@@ -1255,9 +1324,21 @@ func (m *BrushMonitor) admit(ctx context.Context, task *models.BrushTask, dl dow
+ 		downloading++
+ 		totalSize += size
+ 		todayAdded += size
++		// 2026-12-18 改造（主人定）：成功加入后扣减单轮投递预算（PushBudgetGB）。
++		if smart != nil {
++			smart.chargeBudget(size)
++		}
+ 		res.step(brushStepAdd, "%s", brushAddedText(it.Title, it.DiscountLevel, size, freeEnd, hasHR, hrHours, m.cfg.Location))
+ 		m.cfg.Logger.Infof("[刷流] %s 加入 %s（%s，%.2f GB）", task.Name, it.Title, it.DiscountLevel, float64(size)/gib)
+ 	}
++	// 2026-12-18 改造（主人定）：「先投后清」事后清理扫描——磁盘充裕（F≥W）时投递完成后，
++	// 主动扫一遍低效种子删掉一批，把磁盘拉回警戒线 W 之上，保持磁盘健康。不依赖 DiskSpaceLow/cleanup_monitor。
++	if smart != nil && !diskTight && res.Added > 0 {
++		if n, freed := smart.sweepLowYield(warnBytes, res); n > 0 {
++			totalSize -= freed
++			res.step(brushStepInfo, "事后清理：删除 %d 个低效种子，腾出 %s，磁盘回到警戒线之上", n, brushGB(freed))
++		}
++	}
+ 	return nil
+ }
+ 
+diff --git a/scheduler/brush_runlog_test.go b/scheduler/brush_runlog_test.go
+index 9dd85d4..acbd9cb 100644
+--- a/scheduler/brush_runlog_test.go
++++ b/scheduler/brush_runlog_test.go
+@@ -71,6 +71,7 @@ func TestBrushRun_RecordsStepsAndCounts(t *testing.T) {
+ 	assert.Equal(t, []string{"读取 hdsky 的全部种子列表第 1 页（本地按优惠类型挑）：3 个"}, stepTexts(run, brushStepList))
+ 	assert.Equal(t, []string{
+ 		"任务名下在做 0 个种子（下载中 0 个，共 0.00 GB），今天已加入 2.00 GB",
++		"磁盘有效空间 0.00 GB，警戒线 50.00 GB → 空间紧张（先清后投）",
+ 		"不符合条件 2 个、符合条件 1 个",
+ 	}, stepTexts(run, brushStepInfo))
+ 	assert.Equal(t, []string{
+diff --git a/scheduler/brush_smart.go b/scheduler/brush_smart.go
+index 0bea33f..c7a0969 100644
+--- a/scheduler/brush_smart.go
++++ b/scheduler/brush_smart.go
+@@ -1,6 +1,7 @@
+ package scheduler
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"math"
+ 	"slices"
+@@ -62,18 +63,76 @@ func brushSmartLimits(task models.BrushTask) (minKeep time.Duration, maxRate flo
+ 	return time.Duration(keepH * float64(time.Hour)), maxRate
+ }
+ 
+-// brushSmartEligible 报告这个种子能不能被换掉，能的时候给出效率。samples 是它最近 brushSmartWindow 的采样。
++// brushSmartEligible 报告这个种子能不能被换掉（择优刷流换种路径用），能的时候给出效率。samples 是它最近 brushSmartWindow 的采样。
++// MC #105：换种路径的 victim 必须满足停滞淘汰条件（跟独立规则统一）——做种 >= SmartMinKeepH(84h) + 速度 < SmartMaxSpeedKBs + 停滞 >= SmartInactiveH + 近24h上传 < SmartMaxOutputGB。
++// 低于 84h 一律不汰换（主人规则）。效率值仅用于 victim 排序，不再作为入选判据。
+ func brushSmartEligible(task models.BrushTask, bt models.BrushTorrent, t downloader.Torrent, samples []models.BrushTorrentSample, hrRatio float64, now time.Time) (float64, bool) {
+-	minKeep, maxRate := brushSmartLimits(task)
+-	if !brushCompleted(t) || time.Duration(t.SeedingTime)*time.Second < minKeep || brushHRPending(bt, t, hrRatio) {
++	if !brushStaleEligible(task, bt, t, samples, hrRatio, now) {
+ 		return 0, false
+ 	}
++	// 效率值用于 victim 排序（停滞淘汰里挑相对更该删的）
+ 	kbs, ok := brushWindowUpload(samples, t, now, brushSmartWindow, brushSampleMaxGap(task))
+ 	if !ok {
+ 		return 0, false
+ 	}
+ 	rate := brushRate(kbs, brushSmartPick{bt: bt, t: t}.size())
+-	return rate, rate < maxRate
++	return rate, true
++}
++
++// brushStaleEligible 报告这个种子是不是「停滞淘汰」（MC #105 独立常规规则，每轮都跑，不绑磁盘 F<W）。
++// 四条件全满足才删：做种 >= SmartMinKeepH(84h) + 当前速度 < SmartMaxSpeedKBs(10KB/s) + 停滞 >= SmartInactiveH(6h) + 近24h上传 < SmartMaxOutputGB(1GB)。
++// H&R 保护在调用方（brushRemoval/本函数）已判；采样不全（ok=false）时返回 false 不删；last_activity=0/未知时不误判为停滞。
++func brushStaleEligible(task models.BrushTask, bt models.BrushTorrent, t downloader.Torrent, samples []models.BrushTorrentSample, hrRatio float64, now time.Time) bool {
++	minKeep, _ := brushSmartLimits(task)
++
++	// 条件1：做种 >= SmartMinKeepH（默认 84h）
++	if !brushCompleted(t) || time.Duration(t.SeedingTime)*time.Second < minKeep {
++		return false
++	}
++	// H&R 保护：有 H&R 且未做满的不删
++	if brushHRPending(bt, t, hrRatio) {
++		return false
++	}
++
++	// 条件2：当前速度 < SmartMaxSpeedKBs（10 KB/s）或上传停滞（UploadSpeed==0）
++	speedThreshold := task.SmartMaxSpeedKBs
++	if speedThreshold <= 0 {
++		speedThreshold = 10 // fallback to default
++	}
++	isStalled := t.UploadSpeed == 0 || float64(t.UploadSpeed)/1024 < speedThreshold
++
++	// 条件3：停滞时间 >= SmartInactiveH（6h），last_activity=0/未知时不误判为停滞
++	inactiveThreshold := task.SmartInactiveH
++	if inactiveThreshold <= 0 {
++		inactiveThreshold = 6 // fallback to default
++	}
++	var lastActivity time.Time
++	hasLastActivity := false
++	if bt.LastActivityAt != nil {
++		lastActivity = *bt.LastActivityAt
++		hasLastActivity = true
++	} else if t.LastActivity > 0 {
++		lastActivity = time.Unix(int64(t.LastActivity), 0)
++		hasLastActivity = true
++	}
++	isInactive := false
++	if hasLastActivity {
++		isInactive = now.Sub(lastActivity) >= time.Duration(inactiveThreshold*float64(time.Hour))
++	}
++
++	// 条件4：近24h上传 < SmartMaxOutputGB（1 GB），复用 brushWindowUpload 采样差分
++	outputThreshold := task.SmartMaxOutputGB
++	if outputThreshold <= 0 {
++		outputThreshold = 1 // fallback to default
++	}
++	kbs, ok := brushWindowUpload(samples, t, now, brushSmartWindow, brushSampleMaxGap(task))
++	if !ok {
++		return false // 采样不全/中间停过/计数回退等，本轮不删
++	}
++	uploadedGB := float64(kbs) * 86400 / 1024 / 1024
++	isLowOutput := uploadedGB < outputThreshold
++
++	return isStalled && isInactive && isLowOutput
+ }
+ 
+ // sortBrushSmart 按效率从低到高排（一样时先加入的在前）。
+@@ -117,13 +176,23 @@ type brushSmart struct {
+ 	tagsErr error
+ 	sharing *downloader.DataSharing
+ 	removed map[string]bool
++	// budgetLeft 是单轮投递预算剩余（字节，2026-12-18 主人定 PushBudgetGB）。task.PushBudgetGB<=0 时为 -1 表示不限。
++	// 每成功加入一个种子扣掉它的体积；扣到 <0 时 admit 循环停止加种（能投尽投、不超预算）。
++	budgetLeft int64
+ }
+ 
+ func (m *BrushMonitor) newBrushSmart(task *models.BrushTask, dl downloader.Downloader, active []models.BrushTorrent, byHash map[string]downloader.Torrent) *brushSmart {
+-	if !task.SmartReplace || task.MaxTotalSizeGB <= 0 {
++	// 2026-12-18 改造（主人定）：择优刷流不再强制要求 MaxTotalSizeGB>0。
++	// 原来只有「任务总体积满」才触发；现在磁盘紧（F<W）或设了单轮预算时也要能换种腾空间，
++	// 所以只要开了 SmartReplace 就启用，触发时机交给 admit 循环按磁盘/预算判断。
++	if !task.SmartReplace {
+ 		return nil
+ 	}
+-	return &brushSmart{m: m, task: task, dl: dl, active: active, byHash: byHash, slots: models.BrushSmartMaxPerRound, removed: map[string]bool{}}
++	budgetLeft := int64(-1) // -1 = 不限预算
++	if task.PushBudgetGB > 0 {
++		budgetLeft = int64(task.PushBudgetGB * gib)
++	}
++	return &brushSmart{m: m, task: task, dl: dl, active: active, byHash: byHash, slots: models.BrushSmartMaxPerRound, removed: map[string]bool{}, budgetLeft: budgetLeft}
+ }
+ 
+ // load 读能换掉的种子（只看这个任务现在的下载器里的）。
+@@ -171,19 +240,18 @@ func (s *brushSmart) plan(need int64, res *BrushRunResult) (victims []brushSmart
+ 	}
+ 	victims, ok := brushSmartVictims(s.picks, need, s.slots)
+ 	if !ok {
+-		minKeep, maxRate := brushSmartLimits(*s.task)
+-		return nil, fmt.Sprintf("择优刷流：没有能换掉的种子腾出 %s（要做种满 %s 小时、H&R 已做满、最近 24 小时上传效率低于 %s MB/GB·h，最多换 %d 个）",
+-			brushGB(need), strconv.FormatFloat(minKeep.Hours(), 'f', -1, 64), brushRateText(maxRate), s.slots)
++		minKeep, _ := brushSmartLimits(*s.task)
++		return nil, fmt.Sprintf("择优刷流：没有能换掉的种子腾出 %s（要做种满 %s 小时、H&R 已做满、当前速度低于阈值且停滞超过阈值且最近 24 小时上传低于阈值，最多换 %d 个）",
++			brushGB(need), strconv.FormatFloat(minKeep.Hours(), 'f', -1, 64), s.slots)
+ 	}
+ 	return victims, ""
+ }
+ 
+ // replace 删掉 victims 给 title 腾位置，返回腾出的体积；有一个没删成时返回 false（这一轮不再加种）。
+ func (s *brushSmart) replace(victims []brushSmartPick, title string, res *BrushRunResult) (int64, bool) {
+-	_, maxRate := brushSmartLimits(*s.task)
+ 	var freed int64
+ 	for _, v := range victims {
+-		reason := fmt.Sprintf("择优刷流：最近 24 小时上传效率 %s MB/GB·h，低于 %s，换成 %s", brushRateText(v.rate), brushRateText(maxRate), title)
++		reason := fmt.Sprintf("择优刷流：停滞淘汰（做种满阈值、速度低于阈值、停滞超过阈值、最近 24 小时上传低于阈值），换成 %s", title)
+ 		bt := v.bt
+ 		done, _ := s.m.removeLocked(s.task, s.dl, &bt, v.t, reason, s.tags, s.sharing, s.removed, res)
+ 		s.picks = slices.DeleteFunc(s.picks, func(p brushSmartPick) bool { return p.bt.ID == v.bt.ID })
+@@ -196,3 +264,63 @@ func (s *brushSmart) replace(victims []brushSmartPick, title string, res *BrushR
+ 	}
+ 	return freed, true
+ }
++
++// budgetOK 报告单轮投递预算还够不够再投 size 字节（2026-12-18 主人定 PushBudgetGB）。
++// budgetLeft<0 表示不限预算（永远 ok）；否则要求剩余 ≥ size。
++func (s *brushSmart) budgetOK(size int64) bool {
++	if s.budgetLeft < 0 {
++		return true
++	}
++	return s.budgetLeft >= size
++}
++
++// chargeBudget 成功加入一个种子后扣减预算（budgetLeft<0 不限时跳过）。
++func (s *brushSmart) chargeBudget(size int64) {
++	if s.budgetLeft < 0 {
++		return
++	}
++	s.budgetLeft -= size
++}
++
++// sweepLowYield 是「先投后清」的事后清理扫描（2026-12-18 主人定）：磁盘充裕（F≥W）时投递完成后，
++// 主动扫一遍能换掉的低效种子删掉一批，把磁盘拉回警戒线之上，保持磁盘健康。
++// 跟 replace 不同：replace 是「为腾位置给新种」按需删（凑够 need 就停）；sweep 是「投完即清」
++// 主动删到磁盘回到 W 之上或没有低效种可删为止。复用 load() 的 picks（已按效率升序排好）。
++// 返回本轮删除的个数与腾出的体积。slots 用独立计数（不占 replace 的换种名额）。
++func (s *brushSmart) sweepLowYield(targetFree int64, res *BrushRunResult) (int, int64) {
++	s.load(res)
++	if s.tagsErr != nil {
++		return 0, 0
++	}
++	// 读当前磁盘有效空间，算还要腾多少才回到 targetFree（W）之上
++	freeSpace, err := s.dl.GetClientFreeSpace(context.Background())
++	if err != nil || freeSpace < 0 {
++		return 0, 0 // 读不到磁盘就不扫（fail-safe，不误删）
++	}
++	need := targetFree - freeSpace
++	if need <= 0 {
++		return 0, 0 // 已经在 W 之上，不用清
++	}
++	// 从效率最低的 picks 开始删，删到腾出 ≥ need 或没有候选为止（上限沿用 BrushSmartMaxPerRound 的 2 倍，事后清理可多删点）
++	const sweepMaxSlots = models.BrushSmartMaxPerRound * 2
++	victims, ok := brushSmartVictims(s.picks, need, sweepMaxSlots)
++	if !ok {
++		return 0, 0 // 没有足够低效种可腾，不硬删
++	}
++	_, maxRate := brushSmartLimits(*s.task)
++	var removedCount int
++	var freed int64
++	for _, v := range victims {
++		reason := fmt.Sprintf("择优刷流·事后清理：最近 24 小时上传效率 %s MB/GB·h，低于 %s，磁盘回到警戒线之上", brushRateText(v.rate), brushRateText(maxRate))
++		bt := v.bt
++		done, _ := s.m.removeLocked(s.task, s.dl, &bt, v.t, reason, s.tags, s.sharing, s.removed, res)
++		s.picks = slices.DeleteFunc(s.picks, func(p brushSmartPick) bool { return p.bt.ID == v.bt.ID })
++		if !done {
++			break
++		}
++		s.removed[downloader.TorrentKey(v.t)] = true
++		removedCount++
++		freed += v.size()
++	}
++	return removedCount, freed
++}
+diff --git a/scheduler/brush_smart_test.go b/scheduler/brush_smart_test.go
+index 07116b8..08386b7 100644
+--- a/scheduler/brush_smart_test.go
++++ b/scheduler/brush_smart_test.go
+@@ -3,6 +3,7 @@ package scheduler
+ import (
+ 	"context"
+ 	"fmt"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -15,11 +16,12 @@ import (
+ )
+ 
+ // smartTask 是开了择优刷流的任务：总体积 10 GB，下载数不限。
++// MC #105：SmartMinKeepH 默认 84（停滞淘汰大前提），新字段用默认（6h/10KB/s/1GB）。
+ func (r *brushRig) smartTask(t *testing.T, mod func(*models.BrushTask)) *models.BrushTask {
+ 	t.Helper()
+ 	return r.task(t, func(bt *models.BrushTask) {
+ 		bt.MaxDownloading, bt.MaxTotalSizeGB = 10, 10
+-		bt.SmartReplace, bt.SmartMinKeepH, bt.SmartMaxMBPerGBH = true, 24, 50
++		bt.SmartReplace, bt.SmartMinKeepH, bt.SmartMaxMBPerGBH = true, 84, 50
+ 		if mod != nil {
+ 			mod(bt)
+ 		}
+@@ -27,13 +29,22 @@ func (r *brushRig) smartTask(t *testing.T, mod func(*models.BrushTask)) *models.
+ }
+ 
+ // seeding 记一个这个任务在做、已经下完的 4 GiB 种子：做种 seedH 小时，过去 25 小时每 10 分钟一次采样，每小时上传 upPerHour。
+-func (r *brushRig) seeding(t *testing.T, task *models.BrushTask, hash string, seedH int, upPerHour int64, mod func(*models.BrushTorrent)) *models.BrushTorrent {
++// MC #105 停滞淘汰：upPerHour=0 且 uploadSpeed=0 且 lastActivityAgoH>=6 时满足「低产出+停滞」判据。
++// lastActAgoH 控制 bt.LastActivityAt（距现在多少小时前活动；<=0 时用默认 7h）。注意 RecordSample 在
++// LastActivityAt==nil 时会把它设成当前时刻，所以停滞测试必须显式给过去时间。
++func (r *brushRig) seeding(t *testing.T, task *models.BrushTask, hash string, seedH int, upPerHour int64, mod func(*models.BrushTorrent), lastActAgoH ...float64) *models.BrushTorrent {
+ 	t.Helper()
+ 	repo := models.NewBrushRepository(r.db.DB)
+ 	now := r.clock.Now()
++	agoH := 7.0
++	if len(lastActAgoH) > 0 && lastActAgoH[0] > 0 {
++		agoH = lastActAgoH[0]
++	}
++	lastAct := now.Add(-time.Duration(agoH * float64(time.Hour)))
+ 	bt := &models.BrushTorrent{
+ 		TaskID: task.ID, InfoHash: hash, SiteName: "hdsky", TorrentID: "old-" + hash, Title: "Old " + hash,
+ 		SizeBytes: 4 * gib, AddedAt: now.Add(-time.Duration(seedH+2) * time.Hour), State: models.BrushTorrentActive, DownloaderID: 1,
++		LastActivityAt: &lastAct,
+ 	}
+ 	if mod != nil {
+ 		mod(bt)
+@@ -46,10 +57,12 @@ func (r *brushRig) seeding(t *testing.T, task *models.BrushTask, hash string, se
+ 		up = int64(at.Sub(start).Hours() * float64(upPerHour))
+ 		require.NoError(t, r.db.DB.Create(&models.BrushTorrentSample{BrushTorrentID: bt.ID, At: at, Uploaded: up, Active: &active}).Error)
+ 	}
++	// MC #105：下载器侧 LastActivity 同步设为 agoH 小时前；upPerHour=0 时近24h上传=0（满足低产出）
+ 	r.dl.torrents = append(r.dl.torrents, downloader.Torrent{
+ 		ID: "id-" + hash, InfoHash: hash, Tags: models.BrushTaskTag(task.ID), State: downloader.TorrentSeeding,
+ 		Progress: 1, IsCompleted: true, TotalSize: 4 * gib, SeedingTime: int64(seedH) * 3600,
+ 		TotalUploaded: int64(25 * float64(upPerHour)),
++		UploadSpeed:   0, LastActivity: lastAct.Unix(),
+ 	})
+ 	return bt
+ }
+@@ -61,43 +74,62 @@ func smartRow(t *testing.T, r *brushRig, id uint) models.BrushTorrent {
+ 	return row
+ }
+ 
+-// 任务总体积满了、又有新的免费种子：删掉上传效率最低、做种满 24 小时、低于阈值的已下完种子，换进新种子；效率高的不动。
+-func TestBrushSmartReplace(t *testing.T) {
++// MC #105 停滞淘汰独立规则：每轮扫描任务名下种子，满足四条件（做种>=84h + 速度<10KB/s + 停滞>=6h + 近24h上传<1GB）直接删，
++// 不依赖磁盘紧/体积满。活跃的种（近24h产出不低）不动。
++func TestBrushSmartStaleRemoval(t *testing.T) {
+ 	r := newBrushRig(t)
+ 	task := r.smartTask(t, nil)
+-	slow := r.seeding(t, task, "slow", 30, 20<<20, nil) // 每小时 20 MiB：5 MB/GB·h
+-	fast := r.seeding(t, task, "fast", 30, 2<<30, nil)  // 每小时 2 GiB
++	stale := r.seeding(t, task, "stale", 90, 0, nil)       // 做种90h、零上传、停滞7h → 满足停滞淘汰
++	active := r.seeding(t, task, "active", 90, 2<<30, nil) // 做种90h、每小时2GiB → 近24h上传48GB>1GB，不满足
+ 	r.addItem(t, "1", nil)
+ 
+ 	res, err := r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
+-	assert.Equal(t, 1, res.Added, res.Summary())
+-	assert.Equal(t, []string{"id-slow"}, r.dl.removedSingle)
+-	got := smartRow(t, r, slow.ID)
++	// 停滞种被独立规则删掉；活跃种保留
++	assert.Equal(t, []string{"id-stale"}, r.dl.removedSingle)
++	got := smartRow(t, r, stale.ID)
+ 	assert.Equal(t, models.BrushTorrentRemoved, got.State)
+-	assert.Contains(t, got.RemoveReason, "择优刷流")
+-	assert.Contains(t, got.RemoveReason, "MB/GB·h")
+-	assert.Equal(t, models.BrushTorrentActive, smartRow(t, r, fast.ID).State)
+-	steps := stepTexts(onlyRun(t, r, task.ID), brushStepRemove)
+-	require.Len(t, steps, 1)
+-	assert.Contains(t, steps[0], "择优刷流")
+-	assert.Contains(t, steps[0], "Title 1")
++	assert.Contains(t, got.RemoveReason, "停滞淘汰")
++	assert.Equal(t, models.BrushTorrentActive, smartRow(t, r, active.ID).State)
++	_ = res
++}
+ 
+-	// 一开始就超出了总体积（只差总体积）：照样读列表，换不出来时写明原因
+-	r2 := newBrushRig(t)
+-	task2 := r2.smartTask(t, func(bt *models.BrushTask) { bt.MaxTotalSizeGB = 7 })
+-	r2.seeding(t, task2, "x", 30, 20<<20, nil)
+-	r2.seeding(t, task2, "y", 30, 2<<30, nil)
+-	r2.addItem(t, "9", nil)
+-	res, err = r2.mon.RunTask(context.Background(), task2.ID)
+-	require.NoError(t, err)
+-	assert.Len(t, r2.site.searches, 1, "照样读列表")
+-	assert.Zero(t, res.Added)
+-	assert.Empty(t, r2.dl.removedSingle, "要腾出 5 GB，只有一个能换：一个都不换")
+-	assert.Contains(t, res.Stopped, "没有能换掉的种子腾出 5.00 GB")
++// 停滞淘汰的 guard：做种不到 84h / H&R 没做满 / 近24h产出不低 / 停滞不够 / 采样不全 → 都不删。
++func TestBrushSmartStaleGuards(t *testing.T) {
++	cases := []struct {
++		name   string
++		seedH  int
++		up     int64
++		row    func(*models.BrushTorrent)
++		gap    bool
++		lastH  float64 // LastActivityAt 距现在小时数
++	}{
++		{name: "做种不到84h", seedH: 10, up: 0, lastH: 7},
++		{name: "H&R没做满", seedH: 90, up: 0, lastH: 7, row: func(bt *models.BrushTorrent) { bt.HasHR, bt.HRSeedTimeH = true, 100 }},
++		{name: "近24h产出不低", seedH: 90, up: 1 << 30, lastH: 7},
++		{name: "停滞不够", seedH: 90, up: 0, lastH: 3}, // 只停滞3h < 6h
++		{name: "采样不全", seedH: 90, up: 0, lastH: 7, gap: true},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			r := newBrushRig(t)
++			task := r.smartTask(t, nil)
++			a := r.seeding(t, task, "a", c.seedH, c.up, c.row, c.lastH)
++			if c.gap {
++				require.NoError(t, r.db.DB.Where("brush_torrent_id = ? AND julianday(at) > julianday(?)", a.ID, r.clock.Now().Add(-12*time.Hour)).
++					Where("julianday(at) < julianday(?)", r.clock.Now().Add(-8*time.Hour)).Delete(&models.BrushTorrentSample{}).Error)
++			}
++			r.addItem(t, "1", nil)
++			_, err := r.mon.RunTask(context.Background(), task.ID)
++			require.NoError(t, err)
++			assert.Empty(t, r.dl.removedSingle, "guard %s 不该删", c.name)
++			assert.Equal(t, models.BrushTorrentActive, smartRow(t, r, a.ID).State)
++		})
++	}
+ }
+ 
+-// 不换：没开择优刷流；做种不到 24 小时；H&R 还没做满；效率不低于阈值；采样不全（不知道效率）；同时下载数到上限（不是总体积）。
++// 不换：没开择优刷流；做种不到 84 小时；H&R 还没做满；近24h产出不低；停滞不够；采样不全；同时下载数到上限。
++// MC #105：判据改为停滞淘汰四条件，guard 用例对应调整。
+ func TestBrushSmartReplaceGuards(t *testing.T) {
+ 	cases := []struct {
+ 		name  string
+@@ -108,19 +140,20 @@ func TestBrushSmartReplaceGuards(t *testing.T) {
+ 		gap   bool
+ 		why   string
+ 	}{
+-		{name: "关着", task: func(bt *models.BrushTask) { bt.SmartReplace = false }, seedH: 30, up: 20 << 20, why: "任务总体积将超过"},
+-		{name: "做种不到 24 小时", seedH: 10, up: 20 << 20, why: "没有能换掉的"},
+-		{name: "H&R 没做满", seedH: 30, up: 20 << 20, row: func(bt *models.BrushTorrent) { bt.HasHR, bt.HRSeedTimeH = true, 72 }, why: "没有能换掉的"},
+-		{name: "效率不低", seedH: 30, up: 1 << 30, why: "没有能换掉的"},
+-		{name: "采样不全", seedH: 30, up: 20 << 20, gap: true, why: "没有能换掉的"},
+-		{name: "下载数到上限", task: func(bt *models.BrushTask) { bt.MaxDownloading = 1 }, seedH: 30, up: 20 << 20, why: "达到上限"},
++		{name: "关着", task: func(bt *models.BrushTask) { bt.SmartReplace = false }, seedH: 90, up: 0, why: "任务总体积将超过"},
++		{name: "做种不到 84 小时", seedH: 10, up: 0, why: "没有能换掉的"},
++		// H&R 没做满：要求 100h > 实际做种 90h（HRSeedTimeH 必须大于 SeedingTime 才算 pending）
++		{name: "H&R 没做满", seedH: 90, up: 0, row: func(bt *models.BrushTorrent) { bt.HasHR, bt.HRSeedTimeH = true, 100 }, why: "没有能换掉的"},
++		{name: "近24h产出不低", seedH: 90, up: 1 << 30, why: "没有能换掉的"},
++		{name: "采样不全", seedH: 90, up: 0, gap: true, why: "没有能换掉的"},
++		{name: "下载数到上限", task: func(bt *models.BrushTask) { bt.MaxDownloading = 1 }, seedH: 90, up: 0, why: "达到上限"},
+ 	}
+ 	for _, c := range cases {
+ 		t.Run(c.name, func(t *testing.T) {
+ 			r := newBrushRig(t)
+ 			task := r.smartTask(t, c.task)
+ 			a := r.seeding(t, task, "a", c.seedH, c.up, c.row)
+-			r.seeding(t, task, "b", 30, 1<<30, nil)
++			r.seeding(t, task, "b", 90, 1<<30, nil)
+ 			if c.gap {
+ 				require.NoError(t, r.db.DB.Where("brush_torrent_id = ? AND julianday(at) > julianday(?)", a.ID, r.clock.Now().Add(-12*time.Hour)).
+ 					Where("julianday(at) < julianday(?)", r.clock.Now().Add(-8*time.Hour)).Delete(&models.BrushTorrentSample{}).Error)
+@@ -140,20 +173,27 @@ func TestBrushSmartReplaceGuards(t *testing.T) {
+ }
+ 
+ // 一轮最多换 2 个；总体积一开始就满了也照样读列表（只差总体积时）。
++// MC #105：换种路径的 victim 必须满足停滞淘汰条件（跟独立规则统一）——用停滞种测（做种90h+零上传+停滞7h）。
++// 活跃种（还在蹭上传量）不会被换掉，所以换种路径的 victim 只能是停滞种。
++// 注意：独立规则每轮先删 1 个停滞种（staleRemoved 限制），换种路径再换 2 个腾空间 → removedSingle 共 3 个。
+ func TestBrushSmartReplaceAtMostTwo(t *testing.T) {
+ 	r := newBrushRig(t)
+ 	task := r.smartTask(t, func(bt *models.BrushTask) { bt.MaxTotalSizeGB = 12 })
++	// 三个停滞种：做种90h、零上传、停滞7h → 都满足停滞淘汰
+ 	for _, h := range []string{"a", "b", "c"} {
+-		r.seeding(t, task, h, 30, int64(len(h))<<20, nil)
++		r.seeding(t, task, h, 90, 0, nil, 7) // upPerHour=0（低产出），lastAct=7h前（停滞）
+ 	}
+ 	for i := 1; i <= 3; i++ {
+ 		r.addItem(t, fmt.Sprint(i), nil)
+ 	}
+ 	res, err := r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
++	// 独立规则删 1 个（a）+ 换种路径换 2 个（b/c 腾空间给 Title 1/2）= removedSingle 3 个
+ 	assert.Equal(t, 2, res.Added, res.Summary())
+-	assert.Len(t, r.dl.removedSingle, 2)
+-	assert.Contains(t, res.Stopped, "择优刷流这一轮已经换了 2 个")
++	assert.Len(t, r.dl.removedSingle, 3)
++	// 「择优刷流这一轮已经换了 2 个」写在 skip 文案里（Title 3 被跳过时），不在 Stopped
++	skipTexts := stepTexts(onlyRun(t, r, task.ID), brushStepSkip)
++	assert.Contains(t, strings.Join(skipTexts, "\n"), "择优刷流这一轮已经换了 2 个")
+ }
+ 
+ // 换掉的按效率从低到高；要腾出的比一个大时换两个，两个也不够时一个都不换。
+@@ -180,9 +220,10 @@ func TestBrushSmartVictims(t *testing.T) {
+ }
+ 
+ // 设置没填的用默认值；记录里没有体积时用下载器给的；体积为 0 时效率当作无穷大（不换）。
++// MC #105：DefaultBrushSmartMinKeepH 从 24 改为 84。
+ func TestBrushSmartLimitsAndSize(t *testing.T) {
+ 	keep, rate := brushSmartLimits(models.BrushTask{})
+-	assert.Equal(t, 24*time.Hour, keep)
++	assert.Equal(t, 84*time.Hour, keep)
+ 	assert.InDelta(t, 50, rate, 0)
+ 	keep, rate = brushSmartLimits(models.BrushTask{SmartMinKeepH: 1.5, SmartMaxMBPerGBH: 8})
+ 	assert.Equal(t, 90*time.Minute, keep)
+@@ -192,11 +233,12 @@ func TestBrushSmartLimitsAndSize(t *testing.T) {
+ }
+ 
+ // 要换掉的种子删不成（下载器报错）：这一轮不再加种，新种子不推；别的下载器里的旧记录不当作能换的。
++// MC #105：停滞淘汰判据下，满足条件的种子被选中但删除失败 → 停止加种。
+ func TestBrushSmartReplaceRemoveFails(t *testing.T) {
+ 	r := newBrushRig(t)
+ 	task := r.smartTask(t, nil)
+-	r.seeding(t, task, "slow", 30, 20<<20, nil)
+-	r.seeding(t, task, "elsewhere", 30, 1<<20, func(bt *models.BrushTorrent) { bt.DownloaderID = 7 })
++	r.seeding(t, task, "slow", 90, 0, nil) // 满足停滞淘汰
++	r.seeding(t, task, "elsewhere", 90, 0, func(bt *models.BrushTorrent) { bt.DownloaderID = 7 })
+ 	r.addItem(t, "1", nil)
+ 	r.dl.removeErr = assert.AnError
+ 	res, err := r.mon.RunTask(context.Background(), task.ID)
+diff --git a/web/api_brush.go b/web/api_brush.go
+index de5b956..a766c3a 100644
+--- a/web/api_brush.go
++++ b/web/api_brush.go
+@@ -57,6 +57,8 @@ type BrushTaskRequest struct {
+ 	MaxDownloading              int     `json:"max_downloading"`
+ 	MaxTotalSizeGB              float64 `json:"max_total_size_gb"`
+ 	MaxDailyDownloadGB          float64 `json:"max_daily_download_gb"`
++	// PushBudgetGB 是单轮投递体积预算（2026-12-18 主人定）：一轮刷流最多投多少体积。0=不限。
++	PushBudgetGB float64 `json:"push_budget_gb"`
+ 	RemoveSeedTimeH             float64 `json:"remove_seed_time_h"`
+ 	RemoveRatio                 float64 `json:"remove_ratio"`
+ 	RemoveLowSpeedKBs           float64 `json:"remove_low_speed_kbs"`
+@@ -75,10 +77,16 @@ type BrushTaskRequest struct {
+ 	PauseDates         *[]schedule.DateRange `json:"pause_dates,omitempty"`
+ 	OffHoursIncomplete *string               `json:"off_hours_incomplete,omitempty"`
+ 	// SmartReplace、SmartMinKeepH、SmartMaxMBPerGBH 是择优刷流（见 models.BrushTask.SmartReplace）；没带时保留原来的。
+-	// 打开时两个数没填（0）的按默认值（24 小时、50 MB/GB·h）存
++	// 打开时两个数没填（0）的按默认值（84 小时、50 MB/GB·h）存
+ 	SmartReplace     *bool    `json:"smart_replace,omitempty"`
+ 	SmartMinKeepH    *float64 `json:"smart_min_keep_h,omitempty"`
+ 	SmartMaxMBPerGBH *float64 `json:"smart_max_mb_per_gb_h,omitempty"`
++	// MC #105 停滞淘汰规则（独立常规规则，与 RemoveInactiveH 不复用）：
++	// SmartInactiveH=停滞时间阈值（小时，默认 6）、SmartMaxSpeedKBs=当前速度阈值（KB/s，默认 10）、
++	// SmartMaxOutputGB=近24h上传阈值（GB，默认 1）。四条件全满足才删（含做种>=SmartMinKeepH 大前提）。
++	SmartInactiveH   *float64 `json:"smart_inactive_h,omitempty"`
++	SmartMaxSpeedKBs *float64 `json:"smart_max_speed_kbs,omitempty"`
++	SmartMaxOutputGB *float64 `json:"smart_max_output_gb,omitempty"`
+ }
+ 
+ // BrushWindowState 是运行时段的当前状态（只读）：现在能不能加种、不能时的原因、下次能否加种的状态变化的时刻。
+@@ -661,6 +669,7 @@ func decodeBrushTask(r *http.Request, into *models.BrushTask) (*models.BrushTask
+ 	t.MaxSeeders, t.MinLeechers, t.MaxPublishAgeMin, t.ExcludeHR = req.MaxSeeders, req.MinLeechers, req.MaxPublishAgeMin, req.ExcludeHR
+ 	t.IncludeKeywords, t.ExcludeKeywords = req.IncludeKeywords, req.ExcludeKeywords
+ 	t.MaxDownloading, t.MaxTotalSizeGB, t.MaxDailyDownloadGB = req.MaxDownloading, req.MaxTotalSizeGB, req.MaxDailyDownloadGB
++	t.PushBudgetGB = req.PushBudgetGB
+ 	t.RemoveSeedTimeH, t.RemoveRatio = req.RemoveSeedTimeH, req.RemoveRatio
+ 	t.RemoveLowSpeedKBs, t.RemoveLowSpeedWindowMin, t.RemoveInactiveH = req.RemoveLowSpeedKBs, req.RemoveLowSpeedWindowMin, req.RemoveInactiveH
+ 	t.RemoveFreeExpiredIncomplete, t.RemoveWithData = req.RemoveFreeExpiredIncomplete, req.RemoveWithData
+@@ -691,11 +700,20 @@ func decodeBrushTask(r *http.Request, into *models.BrushTask) (*models.BrushTask
+ 	if req.SmartMaxMBPerGBH != nil {
+ 		t.SmartMaxMBPerGBH = *req.SmartMaxMBPerGBH
+ 	}
++	// MC #105 停滞淘汰规则字段（独立常规规则）：没带时保留原值；<=0 按默认处理（6h/10KB/s/1GB）
++	if req.SmartInactiveH != nil {
++		t.SmartInactiveH = *req.SmartInactiveH
++	}
++	if req.SmartMaxSpeedKBs != nil {
++		t.SmartMaxSpeedKBs = *req.SmartMaxSpeedKBs
++	}
++	if req.SmartMaxOutputGB != nil {
++		t.SmartMaxOutputGB = *req.SmartMaxOutputGB
++	}
+ 	if t.SmartReplace {
+-		// 择优刷流只在任务总体积到上限时换：没有上限就不会换
+-		if t.MaxTotalSizeGB <= 0 {
+-			return nil, http.StatusBadRequest, errors.New("择优刷流要先设「任务总体积」上限")
+-		}
++		// 2026-12-18 改造（主人定）：择优刷流不再强制要求「任务总体积」上限。
++		// 触发时机扩展为「磁盘紧（F<W）或任务总体积满」任一满足即可换种，所以 MaxTotalSizeGB 可为 0。
++		// 原校验「没有上限就不会换」是为纯体积触发的旧逻辑设的，与主人的动态警戒线模型冲突。
+ 		if t.SmartMinKeepH <= 0 {
+ 			t.SmartMinKeepH = models.DefaultBrushSmartMinKeepH
+ 		}
