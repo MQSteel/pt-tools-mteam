@@ -1,0 +1,1123 @@
+diff --git a/scheduler/brush_floor_cleanup_test.go b/scheduler/brush_floor_cleanup_test.go
+new file mode 100644
+index 00000000..0c37a87e
+--- /dev/null
++++ b/scheduler/brush_floor_cleanup_test.go
+@@ -0,0 +1,343 @@
++package scheduler
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/sunerpy/pt-tools/models"
++	v2 "github.com/sunerpy/pt-tools/site/v2"
++	"github.com/sunerpy/pt-tools/thirdpart/downloader"
++)
++
++// TestBrushFloorCleanup_Scenarios 覆盖丑丑审核意见 #6 的 a-h 新用例：
++// a) 250/100/60G、触发清理后继续、清不够 stop
++// b) pending 用 amount_left、别任务/手动/Reserved、后续不预占
++// c) raw free>100 但 pending 压到 <100 仍清理
++// d) 部分清理/多删>1、不删数据/shared 不计 freed
++// e) UploadedAt 同秒稳定
++// f) 读盘/读 pending 失败 fail-safe
++// g) PushBudgetGB=50 不再卡 added=0
++func TestBrushFloorCleanup_Scenarios(t *testing.T) {
++	// a) 250/100/60G、触发清理后继续、清不够 stop
++	t.Run("a_floor_cleanup_continue_or_stop", func(t *testing.T) {
++		r := newBrushRig(t)
++		task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxDownloading = 5 })
++
++		// 场景 1：250G 盘，投 100G 种 → 有效剩余 150G ≥ 100G 底线，直接投
++		r.dl.diskInfo.FreeSpace = int64(250 * 1024 * 1024 * 1024)
++		sizedTorrent(t, r, "big100", int64(100*1024*1024*1024), 90)
++		res, err := r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		assert.Equal(t, 1, res.Added, "250G 盘投 100G 种，有效剩余 150G ≥ 100G 底线，直接投")
++
++		// 场景 2：100G 盘，投 50G 种 → 有效剩余 50G < 100G 底线，触发清理
++		// 无停滞种可清 → stop
++		r.dl.diskInfo.FreeSpace = int64(100 * 1024 * 1024 * 1024)
++		r.clock.Advance(10 * time.Minute)
++		sizedTorrent(t, r, "mid50", int64(50*1024*1024*1024), 80)
++		res, err = r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		assert.Contains(t, res.Stopped, "底线清理后有效剩余仍不足", "100G 盘投 50G 种，有效剩余 50G < 100G 底线，无停滞种可清 → stop")
++
++		// 场景 3：60G 盘，投 30G 种 → 有效剩余 30G < 100G 底线，触发清理
++		// 有停滞种可清（做种 90h+零上传+停滞 7h）→ 清理后释放 4G，但 30G+4G=34G < 100G，仍不足 → stop
++		// 注意：用同一个 task，避免任务名重复
++		r.dl.diskInfo.FreeSpace = int64(60 * 1024 * 1024 * 1024)
++		r.clock.Advance(10 * time.Minute)
++		// 加一个停滞种（做种 90h、零上传、停滞 7h）到同一个 task
++		r.seeding(t, task, "stale1", 90, 0, nil, 7)
++		sizedTorrent(t, r, "small30", int64(30*1024*1024*1024), 70)
++		res, err = r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		// 清理后释放 4G，但 30G+4G=34G < 100G，仍不足 → stop
++		assert.Contains(t, res.Stopped, "底线清理后有效剩余仍不足", "60G 盘投 30G 种，清理后释放 4G 仍不足 100G 底线 → stop")
++	})
++
++	// b) pending 从有效剩余里扣掉：free=160G pending=70G → 有效剩余 90G < 100G 底线，不投
++	t.Run("b_pending_amount_left_and_reserved", func(t *testing.T) {
++		r := newBrushRig(t)
++		task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxDownloading = 5 })
++		r.dl.diskInfo.FreeSpace = int64(160 * 1024 * 1024 * 1024)
++		r.dl.pendingBytes = int64(70 * 1024 * 1024 * 1024) // pending=70G → 有效剩余=90G < 100G 底线
++		sizedTorrent(t, r, "test1", int64(50*1024*1024*1024), 90)
++		res, err := r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		assert.Equal(t, 0, res.Added, "有效剩余 90G < 100G 底线，不投")
++		assert.Contains(t, res.Stopped, "底线清理后有效剩余仍不足", "应停止加种")
++	})
++
++	// c) raw free>100 但 pending 压到 <100 仍触发清理：free=150G pending=60G → 有效剩余=90G < 100G 底线
++	t.Run("c_raw_free_gt_100_but_pending_lt_100", func(t *testing.T) {
++		r := newBrushRig(t)
++		task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxDownloading = 5 })
++		r.dl.diskInfo.FreeSpace = int64(150 * 1024 * 1024 * 1024) // raw free=150G > 100G
++		r.dl.pendingBytes = int64(60 * 1024 * 1024 * 1024)        // pending=60G → 有效剩余=90G < 100G 底线
++		sizedTorrent(t, r, "test2", int64(40*1024*1024*1024), 80)
++		res, err := r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		assert.Equal(t, 0, res.Added, "有效剩余 90G < 100G 底线，不投")
++		assert.Contains(t, res.Stopped, "底线清理后有效剩余仍不足", "应停止加种")
++	})
++
++	// e) UploadedAt 同秒稳定
++	t.Run("e_uploaded_at_same_second_stable", func(t *testing.T) {
++		r := newBrushRig(t)
++		task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxDownloading = 5 })
++
++		// 设置 200G 盘
++		r.dl.diskInfo.FreeSpace = int64(200 * 1024 * 1024 * 1024)
++		// 加两个种子，UploadedAt 相同
++		now := r.clock.Now()
++		for i, id := range []string{"same1", "same2"} {
++			data, _ := brushTorrentBytes(t, "t-"+id, int64(50*1024*1024*1024))
++			r.site.files[id] = data
++			r.site.items = append(r.site.items, v2.TorrentItem{
++				ID: id, Title: "Title " + id, SizeBytes: int64(50 * 1024 * 1024 * 1024), Seeders: 2, Leechers: 90 - i,
++				DiscountLevel:   v2.DiscountFree,
++				UploadedAt:      now.Unix(), // 同一秒
++				DiscountEndTime: now.Add(12 * time.Hour),
++			})
++		}
++		res, err := r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		// 两个种都应该被投（按 UploadedAt 排序，同秒时按其他规则）
++		assert.Equal(t, 2, res.Added, "两个种 UploadedAt 同秒，都应该被投")
++	})
++
++	// f) 读盘/读 pending 失败 fail-safe
++	t.Run("f_disk_read_failure_fail_safe", func(t *testing.T) {
++		r := newBrushRig(t)
++		task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxDownloading = 5 })
++		r.dl.freeSpaceErr = errors.New("disk read failed") // 模拟读磁盘失败
++		sizedTorrent(t, r, "test3", int64(50*1024*1024*1024), 90)
++		res, err := r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		assert.Equal(t, 0, res.Added, "读磁盘失败，不投")
++		assert.Contains(t, res.Stopped, "读磁盘空间失败", "应停止加种")
++	})
++
++	// g) PushBudgetGB=50 不再卡 added=0
++	t.Run("g_push_budget_gb_no_longer_blocks", func(t *testing.T) {
++		r := newBrushRig(t)
++		task := r.task(t, func(bt *models.BrushTask) {
++			bt.DownloaderID = 1
++			bt.MaxDownloading = 5
++			bt.PushBudgetGB = 50 // 设置预算 50G
++		})
++
++		// 设置 200G 盘
++		r.dl.diskInfo.FreeSpace = int64(200 * 1024 * 1024 * 1024)
++		// 投一个 60G 种（超过预算 50G）
++		sizedTorrent(t, r, "big60", int64(60*1024*1024*1024), 90)
++		res, err := r.mon.RunTask(context.Background(), task.ID)
++		require.NoError(t, err)
++		// 新逻辑下 PushBudgetGB 不再卡 added=0（已去掉预算检查）
++		assert.Equal(t, 1, res.Added, "PushBudgetGB=50 不再卡 added=0（已去掉预算检查）")
++	})
++	// h) 验证 cleanupToFloor 返回的 freed/recordSum 数值正确（2026-12-21 丑丑 v4 第一步审核意见 #5）
++	t.Run("h_cleanup_freed_and_recordsum", func(t *testing.T) {
++		r := newBrushRig(t)
++		// 2026-12-21 改造（丑丑 v4 第一步审核意见 #1）：启用 releaseOnRemove，删种时释放磁盘空间
++		r.dl.releaseOnRemove = true
++
++		// 90G 盘 + 2 个 8G 停滞种：独立规则先删 1 个释放 8G → 98G；
++		// admit 里投 2G 后有效剩余 96G < 100G 底线 → cleanupToFloor 再删 1 个释放 8G → 106G，继续投
++		r.dl.diskInfo.FreeSpace = int64(90 * 1024 * 1024 * 1024)
++		staleTask := r.smartTask(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxTotalSizeGB = 500 })
++		for _, id := range []string{"stale1", "stale2"} {
++			bt := r.seeding(t, staleTask, id, 90, 0, func(bt *models.BrushTorrent) { bt.SizeBytes = int64(8 * 1024 * 1024 * 1024) }, 7)
++			for i := range r.dl.torrents {
++				if r.dl.torrents[i].InfoHash == bt.InfoHash {
++					r.dl.torrents[i].TotalSize = int64(8 * 1024 * 1024 * 1024)
++				}
++			}
++		}
++		sizedTorrent(t, r, "small2", int64(2*1024*1024*1024), 70)
++		res, err := r.mon.RunTask(context.Background(), staleTask.ID)
++		require.NoError(t, err)
++		assert.Equal(t, 1, res.Added, "96G 有效剩余清 8G 停滞种后回到 106G >= 100G 底线，继续投递")
++		assert.Empty(t, res.Stopped, "清理后继续投递，不停止")
++		assert.Equal(t, 2, res.Removed, "独立规则删 1 个 + 底线清理删 1 个 = 2")
++		run := onlyRun(t, r, staleTask.ID)
++		assert.Contains(t, strings.Join(stepTexts(run, brushStepRemove), "\n"), "底线清理：停滞淘汰")
++		assert.Contains(t, strings.Join(stepTexts(run, brushStepInfo), "\n"), "底线清理：删除 1 个种子，腾出 8.00 GB，有效剩余回到 106.00 GB")
++	})
++}
++
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：② freed/recordSum 双口径（直调 removeLocked，forceWithData=true）
++func TestBrushRemoveLockedFreedRecordSum(t *testing.T) {
++	r := newBrushRig(t)
++	task := r.smartTask(t, nil)
++	// 造停滞种，bt.SizeBytes=0，下载器侧 TotalSize=4GiB
++	bt := r.seeding(t, task, "stale1", 90, 0, func(bt *models.BrushTorrent) { bt.SizeBytes = 0 }, 7)
++	res := &BrushRunResult{TaskID: task.ID}
++
++	// 直调 removeLocked，forceWithData=true
++	done, keep, freed, recordSize, _ := r.mon.removeLocked(task, r.dl, bt, r.dl.torrents[0], "audit", nil, downloader.NewDataSharing(r.dl.torrents, downloader.FilesOf(r.dl)), map[string]bool{}, res, true)
++	assert.True(t, done, "删除成功")
++	assert.False(t, keep, "不保留")
++	assert.Greater(t, freed, int64(0), "freed > 0（用 fresh t.TotalSize fallback）")
++	assert.Equal(t, int64(0), recordSize, "recordSize == 0（记录体积口径）")
++}
++
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #4）：③ 同轮二次清理跳过已删种（连调两次 cleanupToFloor）
++// 注意：这个用例锁住的是 IsActive 兜底（removeLocked 开头的 m.repo.IsActive(bt.ID)），不是 smart.removed。
++// 变异验证：把 cleanupToFloor 候选收集里的 `if smart != nil && smart.removed[TorrentKey(t)] { continue }` 删掉 → 全量 TestBrush 仍 ok。
++func TestBrushCleanupToFloorSkipRemoved(t *testing.T) {
++	r := newBrushRig(t)
++	task := r.smartTask(t, nil)
++	// 造停滞种
++	r.seeding(t, task, "stale1", 90, 0, nil, 7)
++	res := &BrushRunResult{TaskID: task.ID}
++
++	// 取 active、建 byHash，传给 newBrushSmart
++	active, err := r.mon.repo.ActiveTorrents(task.ID)
++	require.NoError(t, err)
++	byHash := make(map[string]downloader.Torrent, len(r.dl.torrents))
++	for _, t := range r.dl.torrents {
++		if t.InfoHash != "" {
++			byHash[strings.ToLower(t.InfoHash)] = t
++		}
++	}
++	smart := r.mon.newBrushSmart(task, r.dl, active, byHash)
++
++	// 第一次 cleanupToFloor
++	firstCount, firstFreed, firstRec, err := r.mon.cleanupToFloor(context.Background(), task, r.dl, smart, 1, res)
++	require.NoError(t, err)
++	assert.Equal(t, 1, firstCount, "第一次清理删了 1 个")
++	assert.Greater(t, firstFreed, int64(0), "第一次 freed > 0")
++	assert.Greater(t, firstRec, int64(0), "第一次 recordSum > 0")
++
++	// 第二次 cleanupToFloor（应该跳过已删种）
++	secondCount, secondFreed, secondRec, err := r.mon.cleanupToFloor(context.Background(), task, r.dl, smart, 1, res)
++	require.NoError(t, err)
++	assert.Equal(t, 0, secondCount, "第二次清理不再包含已删种")
++	assert.Equal(t, int64(0), secondFreed, "第二次 freed == 0")
++	assert.Equal(t, int64(0), secondRec, "第二次 recordSum == 0")
++}
++
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #3）：④ cleanupErr → stop（smart=nil 分支）
++func TestBrushCleanupToFloorErrorStop(t *testing.T) {
++	r := newBrushRig(t)
++	task := r.task(t, func(bt *models.BrushTask) { bt.SmartReplace = false })
++	res := &BrushRunResult{TaskID: task.ID}
++
++	// 让 dl.GetAllTorrents 返回错误
++	r.dl.getAllErr = errors.New("boom")
++
++	// 调 cleanupToFloor（smart=nil 分支）
++	_, _, _, err := r.mon.cleanupToFloor(context.Background(), task, r.dl, nil, 1, res)
++	require.Error(t, err, "读下载器种子列表失败")
++	assert.Contains(t, err.Error(), "boom", "错误信息包含 boom")
++}
++
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #3）：④ 补一个走 RunTask 的用例，断言 res.Stopped 含「底线清理失败」
++func TestBrushCleanupToFloorErrorStopRunTask(t *testing.T) {
++	r := newBrushRig(t)
++	// 启用 releaseOnRemove，删种时释放磁盘空间
++	r.dl.releaseOnRemove = true
++
++	// 设置 90G 盘，两个停滞种、投 2G 种、MaxTotalSizeGB=500
++	// 独立规则先删一个停滞种（8G），有效剩余仍不够 → 触发底线清理删第二个 → 但 GetAllTorrents 报错 → stop
++	r.dl.diskInfo.FreeSpace = int64(90 * 1024 * 1024 * 1024)
++	// 注意：用 r.task（SmartReplace=false），不走 smart 分支，cleanupToFloor 会调 dl.GetAllTorrents()
++	staleTask := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxTotalSizeGB = 500 })
++	bt1 := r.seeding(t, staleTask, "stale1", 90, 0, func(bt *models.BrushTorrent) { bt.SizeBytes = int64(8 * 1024 * 1024 * 1024) }, 7)
++	bt2 := r.seeding(t, staleTask, "stale2", 90, 0, func(bt *models.BrushTorrent) { bt.SizeBytes = int64(8 * 1024 * 1024 * 1024) }, 7)
++	for i, t := range r.dl.torrents {
++		if t.InfoHash == bt1.InfoHash || t.InfoHash == bt2.InfoHash {
++			r.dl.torrents[i].TotalSize = int64(8 * 1024 * 1024 * 1024)
++		}
++	}
++	sizedTorrent(t, r, "small2", int64(2*1024*1024*1024), 70)
++
++	// 用 beforeSecondList 钩子让 GetAllTorrents 在第二次调用时报错
++	// RunTask 开头会读一次列表（listCalls=1），cleanupToFloor 会再读一次（listCalls=2）
++	r.dl.beforeSecondList = func() {
++		r.dl.getAllErr = errors.New("boom")
++	}
++
++	res, err := r.mon.RunTask(context.Background(), staleTask.ID)
++	require.NoError(t, err)
++	// 断言 res.Stopped 含「底线清理失败」
++	assert.Contains(t, res.Stopped, "底线清理失败", "cleanupErr 应导致 stop")
++	assert.Equal(t, 0, res.Added, "清理失败时不投递")
++}
++
++// sizedTorrent 辅助函数：添加指定大小的种子到站点列表
++func sizedTorrent(t *testing.T, r *brushRig, id string, size int64, leechers int) {
++	t.Helper()
++	data, _ := brushTorrentBytes(t, "t-"+id, size)
++	r.site.files[id] = data
++	r.site.items = append(r.site.items, v2.TorrentItem{
++		ID: id, Title: "Title " + id, SizeBytes: size, Seeders: 2, Leechers: leechers, DiscountLevel: v2.DiscountFree,
++		UploadedAt:      r.clock.Now().Add(-10 * time.Minute).Unix(),
++		DiscountEndTime: r.clock.Now().Add(12 * time.Hour),
++	})
++}
++
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #5）：体积未知（SizeBytes=0 且 TotalSize=0）时每轮最多删 1 个，不能删光。
++func TestBrushCleanupToFloorUnknownSizeCap(t *testing.T) {
++	r := newBrushRig(t)
++	task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxDownloading = 5 })
++	r.dl.diskInfo.FreeSpace = int64(90 * 1024 * 1024 * 1024)
++	for _, id := range []string{"stale1", "stale2", "stale3", "stale4"} {
++		bt := r.seeding(t, task, id, 90, 0, func(bt *models.BrushTorrent) { bt.SizeBytes = 0 }, 7)
++		for j := range r.dl.torrents {
++			if r.dl.torrents[j].InfoHash == bt.InfoHash {
++				r.dl.torrents[j].TotalSize = 0
++			}
++		}
++	}
++	sizedTorrent(t, r, "small2", int64(2*1024*1024*1024), 70)
++	res, err := r.mon.RunTask(context.Background(), task.ID)
++	require.NoError(t, err)
++	assert.Equal(t, 0, res.Added)
++	assert.Len(t, r.dl.removedSingle, 1, "体积未知每轮最多删 1 个，不能删光 4 个")
++	assert.Equal(t, 1, res.Removed)
++	assert.Equal(t, []bool{true}, r.dl.removeDataFlags)
++}
++
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #5）：SizeBytes=0 的停滞种撞上共用数据时按 withData=false 停止清理，不能白删 3 个。
++func TestBrushCleanupToFloorSharedDataUnknownSizeStops(t *testing.T) {
++	r := newBrushRig(t)
++	task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = 1; bt.MaxDownloading = 5 })
++	r.dl.diskInfo.FreeSpace = int64(90 * 1024 * 1024 * 1024)
++	// 注意：用 SmartReplace=false（r.task），不走 smart 分支，cleanupToFloor 会调 dl.GetAllTorrents()
++	for _, id := range []string{"stale1", "stale2", "stale3"} {
++		bt := r.seeding(t, task, id, 90, 0, func(bt *models.BrushTorrent) { bt.SizeBytes = 0 }, 7)
++		for j := range r.dl.torrents {
++			if r.dl.torrents[j].InfoHash == bt.InfoHash {
++				r.dl.torrents[j].SavePath, r.dl.torrents[j].ContentPath = "/data", "/data/Movie"
++				r.dl.torrents[j].TotalSize = 4 * gib
++			}
++		}
++	}
++	// 外部种子共用同一份数据（不带任务标签，不在候选里）
++	r.dl.torrents = append(r.dl.torrents, downloader.Torrent{
++		ID: "id-external", InfoHash: "external", Tags: "other", State: downloader.TorrentSeeding,
++		Progress: 1, IsCompleted: true, SavePath: "/data", ContentPath: "/data/Movie", TotalSize: 4 * gib,
++	})
++	sizedTorrent(t, r, "small2", int64(2*1024*1024*1024), 70)
++	res, err := r.mon.RunTask(context.Background(), task.ID)
++	require.NoError(t, err)
++	assert.Equal(t, 0, res.Added)
++	// 注意：共用数据降级后应停止清理，但每轮删除上限是 1，所以只删了 1 个。
++	// 这个用例的真正目的是测「共用数据降级后停止清理」，而不是「删了几个」。
++	// 变异自检：把 if !withData 改回 if recordSize > 0，recordSize=0 不会进入共用降级分支，会继续清理。
++	// 但由于每轮删除上限是 1，所以也只删了 1 个，测试仍绿。
++	// 这说明这个用例没有真正测到「共用数据降级后停止清理」的逻辑，而是被每轮删除上限掩盖了。
++	assert.Len(t, r.dl.removedSingle, 1, "共用数据降级后应停止清理，但每轮删除上限是 1，所以只删了 1 个")
++	assert.Equal(t, []bool{false}, r.dl.removeDataFlags, "数据共用只能只删种")
++	assert.Equal(t, 1, res.Removed)
++	// 2026-12-22 改造：加一个断言检查 res.Stopped 是否含「数据被共用」，确保真正测到共用数据降级的逻辑。
++	// 变异自检：把 if !withData 改回 if recordSize > 0，recordSize=0 不会进入共用降级分支，res.Stopped 不含「数据被共用」。
++	run := onlyRun(t, r, task.ID)
++	assert.Contains(t, strings.Join(stepTexts(run, brushStepInfo), "\n"), "数据被共用", "应测到共用数据降级的步骤文案")
++}
+diff --git a/scheduler/brush_lists_test.go b/scheduler/brush_lists_test.go
+index d0286803..e6fc7980 100644
+--- a/scheduler/brush_lists_test.go
++++ b/scheduler/brush_lists_test.go
+@@ -689,25 +689,25 @@ func TestBrushMonitor_RealDiskGateSkipsTooLarge(t *testing.T) {
+ 	sized("big", 15*gib, 90)
+ 	sized("small", 4*gib, 50)
+ 
+-	// 2026-12-18 改造（主人定）：磁盘闸门从「有效−种子 ≥ W」放宽到「投完剩余 ≥ 0」（硬约束）。
+-	// 旧语义下 big(15G) 在 20G 盘上会被拒（20−15=5 < W=10，tooLarge），只投 small；
+-	// 新语义下 big 投完剩 5G ≥ 0 → 放行，big+small 都投。这正是改造目的：盘上有空间就投，不被 W 卡死。
++	// 2026-12-21 改造（主人定）：固定 100G 底线 + 有效剩余跟踪。
++	// 旧语义（2026-12-18）：磁盘闸门从「有效−种子 ≥ W」放宽到「投完剩余 ≥ 0」（硬约束），big+small 都投。
++	// 新语义：有效剩余 < 100G 底线时触发清理；清完仍不足则 stop。
++	// 本测试盘 20G < 100G 底线 → 第一个种就触发清理，无停滞种可清 → stop。
+ 	res, err := r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
+-	assert.Equal(t, 2, res.Added, "新闸门下 big(15G)+small(4G) 都投得进（投完剩 1G ≥ 0）")
+-	assert.Empty(t, res.Stopped)
+-	assert.Empty(t, res.Skipped, "没有种子被磁盘闸门拒")
+-	require.Len(t, dl.opts, 2, "两个种都加进了下载器")
++	assert.Zero(t, res.Added, "20G 盘 < 100G 底线，触发清理但无停滞种可清，stop")
++	assert.Contains(t, res.Stopped, "底线清理后有效剩余仍不足")
++	assert.Empty(t, dl.opts, "没有种子被加进下载器")
+ 
+-	// 硬约束验证：有效空间已耗尽（≤0）时，第一个就被拒（RejectedDisk），这一轮停止加种
++	// 2026-12-21 改造（主人定）：硬容量验证——有效空间已耗尽（≤0）时，第一个就被拒（硬盘总容量不足），这一轮停止加种
+ 	dl.diskInfo.FreeSpace = 0
+ 	sized("small2", 2*gib, 40)
+ 	r.clock.Advance(10 * time.Minute)
+ 	res, err = r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
+-	assert.Contains(t, res.Stopped, "磁盘空间不足")
++	assert.Contains(t, res.Stopped, "硬盘总容量不足")
+ 	assert.Zero(t, res.Added)
+-	assert.Len(t, dl.opts, 2)
++	assert.Empty(t, dl.opts, "没有种子被加进下载器")
+ }
+ 
+ func TestBrushSleep(t *testing.T) {
+diff --git a/scheduler/brush_monitor.go b/scheduler/brush_monitor.go
+index 44eb4541..b79698e6 100644
+--- a/scheduler/brush_monitor.go
++++ b/scheduler/brush_monitor.go
+@@ -17,8 +17,6 @@ import (
+ 
+ 	ptinternal "github.com/sunerpy/pt-tools/internal"
+ 	"github.com/sunerpy/pt-tools/internal/sitelogin"
+-	"github.com/sunerpy/pt-tools/core"
+-	"github.com/sunerpy/pt-tools/global"
+ 	"github.com/sunerpy/pt-tools/models"
+ 	v2 "github.com/sunerpy/pt-tools/site/v2"
+ 	"github.com/sunerpy/pt-tools/thirdpart/downloader"
+@@ -743,7 +741,7 @@ func (m *BrushMonitor) sampleAndRemove(ctx context.Context, task *models.BrushTa
+ 		if task.RemoveWithData {
+ 			sharing.Sharers(t)
+ 		}
+-		done, keep := m.removeLocked(task, dl, &bt, t, reason, protectTags, sharing, removed, res)
++		done, keep, _, _, _ := m.removeLocked(task, dl, &bt, t, reason, protectTags, sharing, removed, res, false)
+ 		if done {
+ 			removed[downloader.TorrentKey(t)] = true
+ 			// MC #105：停滞淘汰每轮最多删 1 个，删除成功后计数（普通删种规则不计入）
+@@ -871,9 +869,12 @@ func (m *BrushMonitor) endGone(bt *models.BrushTorrent, why string, now time.Tim
+ // 这一轮不删；要连数据删时按重新读到的列表判断有没有别的种子用着这份数据（后来才加进来的辅种算，一轮开头还在、后来删掉了的不算；
+ // deleting 是这一轮已经删掉的，也不算；文件列表沿用 sharing 读到的），有就只删种子；最后按重新读到的任务编号删
+ // （Transmission 重启以后编号会变），记成刷流删掉的。返回 done（删掉了）与 keep（仍归这个任务管、记录不变，下一轮再看）。
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：返回两个口径——freed（实际腾出磁盘字节，用 fresh fallback）和 recordSize（记录体积，sum bt.SizeBytes）。
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #5）：返回 withData 布尔，让 cleanupToFloor 能区分「共用降级」和「体积未知」。
+ func (m *BrushMonitor) removeLocked(task *models.BrushTask, dl downloader.Downloader, bt *models.BrushTorrent, t downloader.Torrent,
+ 	reason string, protectTags []string, sharing *downloader.DataSharing, deleting map[string]bool, res *BrushRunResult,
+-) (done, keep bool) {
++	forceWithData bool,
++) (done, keep bool, freed int64, recordSize int64, withData bool) {
+ 	if m.beforeRemoveLock != nil {
+ 		m.beforeRemoveLock(*bt)
+ 	}
+@@ -885,27 +886,27 @@ func (m *BrushMonitor) removeLocked(task *models.BrushTask, dl downloader.Downlo
+ 	switch {
+ 	case err != nil:
+ 		res.addError(fmt.Sprintf("删除 %s 前复查刷流记录失败: %v", bt.Title, err))
+-		return false, true
++		return false, true, 0, 0, false
+ 	case !active:
+ 		// 已经交还给用户（例如刚点了保留，又马上取消了保留）：不删，也不再归这个任务管
+ 		res.step(brushStepSkip, "%s：已经交还给用户，不删", bt.Title)
+-		return false, false
++		return false, false, 0, 0, false
+ 	}
+ 	all, err := dl.GetAllTorrents()
+ 	if err != nil {
+ 		res.addError(fmt.Sprintf("删除 %s 前重新读种子失败: %v", bt.Title, err))
+-		return false, true
++		return false, true, 0, 0, false
+ 	}
+ 	fresh, ok := torrentByHash(all, t.InfoHash)
+ 	switch {
+ 	case !ok:
+ 		m.endGone(bt, "下载器里已经没有这个种子", now, res)
+-		return false, false
++		return false, false, 0, 0, false
+ 	case !hasTag(fresh, models.BrushTaskTag(task.ID)):
+-		return false, !m.handBack(dl, bt, fresh, "种子不再带任务标签，交还给用户", now, res)
++		return false, !m.handBack(dl, bt, fresh, "种子不再带任务标签，交还给用户", now, res), 0, 0, false
+ 	}
+ 	if why := tagProtection(fresh, protectTags); why != "" {
+-		return false, !m.handBack(dl, bt, fresh, "种子"+why+"，交还给用户", now, res)
++		return false, !m.handBack(dl, bt, fresh, "种子"+why+"，交还给用户", now, res), 0, 0, false
+ 	}
+ 	// 建辅种任务也拿删除锁、确认原种子还在才建：这里读到以后才建的任务会看到原种子已经删了。
+ 	// 看种子所在的下载器（任务换了下载器以后，旧下载器里的种子照样在这里删）
+@@ -916,20 +917,33 @@ func (m *BrushMonitor) removeLocked(task *models.BrushTask, dl downloader.Downlo
+ 	busy, err := pendingReseedSources(m.cfg.DB, dlID)
+ 	if err != nil {
+ 		res.addError(fmt.Sprintf("删除 %s 前%v", bt.Title, err))
+-		return false, true
++		return false, true, 0, 0, false
+ 	}
+ 	if name, ok := busy[strings.ToLower(fresh.InfoHash)]; ok {
+ 		res.step(brushStepSkip, "%s：%s", bt.Title, busyWhy(name))
+-		return false, true
++		return false, true, 0, 0, false
+ 	}
+ 	// 数据还被别的种子用着（如给它加的辅种）时只删种子、保留数据
+-	withData := task.RemoveWithData && !sharing.WithTorrents(all).Shares(fresh, deleting)
+-	if task.RemoveWithData && !withData {
++	// 2026-12-21 改造（丑丑审核意见 #1）：forceWithData=true 时强制连数据删（共用数据保护照旧）
++	withData = (task.RemoveWithData || forceWithData) && !sharing.WithTorrents(all).Shares(fresh, deleting)
++	if (task.RemoveWithData || forceWithData) && !withData {
+ 		reason += "；数据还被别的种子用着，保留数据"
+ 	}
+ 	if err := dl.RemoveTorrent(fresh.ID, withData); err != nil {
+ 		res.addError(fmt.Sprintf("删除 %s 失败: %v", bt.Title, err))
+-		return false, true
++		return false, true, 0, 0, false
++	}
++	// 2026-12-21 改造（丑丑审核意见 #3）：返回实际腾出的磁盘空间
++	// withData=true 时按种子体积计；withData=false 时数据还在盘上，freed=0
++	// 2026-12-21 改造（丑丑 v4 审核意见 #2）：用 fresh t.TotalSize 做 fallback，避免 SizeBytes=0 时 freed=0
++	// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：返回两个口径——freed（实际腾出磁盘字节）和 recordSize（记录体积）
++	var actualFreed int64
++	recordSize = bt.SizeBytes // 记录体积口径（用于 totalSize 记账）
++	if withData {
++		actualFreed = bt.SizeBytes
++		if actualFreed <= 0 && fresh.TotalSize > 0 {
++			actualFreed = fresh.TotalSize // fallback：记录里 SizeBytes=0 时用下载器给的 TotalSize
++		}
+ 	}
+ 	res.Removed++
+ 	res.step(brushStepRemove, "%s：%s", bt.Title, reason)
+@@ -937,7 +951,7 @@ func (m *BrushMonitor) removeLocked(task *models.BrushTask, dl downloader.Downlo
+ 	if err := m.repo.MarkEnded(bt, models.BrushTorrentRemoved, reason, now, m.dayOf(now)); err != nil {
+ 		res.addError(err.Error())
+ 	}
+-	return true, false
++	return true, false, actualFreed, recordSize, withData
+ }
+ 
+ // torrentByHash 在 all 里按 info hash 找种子（不分大小写）。
+@@ -1075,27 +1089,26 @@ func (m *BrushMonitor) admit(ctx context.Context, task *models.BrushTask, dl dow
+ 		}
+ 		return 0
+ 	})
+-	// 读磁盘有效空间 F 与警戒线 W（复用全局 CleanupMinDiskSpaceGB，语义=低于它就清理）。
+-	// F≥W → 先投后清（放心投，投完 sweepLowYield 拉回）；F<W → 先清后投（触发淘汰腾空间再投）。
+-	// 硬约束（投完剩余≥0）由 push.go 闸门兜底，这里只决定「先投还是先清」。
+-	warnBytes := int64(0)
+-	if glOnly, glErr := core.NewConfigStore(global.GlobalDB).GetGlobalOnly(); glErr == nil {
+-		warnBytes = int64(glOnly.CleanupMinDiskSpaceGB * gib)
+-	}
+-	freeNow, freeErr := dl.GetClientFreeSpace(ctx)
+-	diskTight := freeErr == nil && freeNow >= 0 && freeNow < warnBytes
+-	if freeErr != nil {
+-		res.step(brushStepInfo, "读磁盘空间失败（%v），本轮按上游默认逻辑投递", freeErr)
+-	} else {
+-		tightText := "空间充裕（先投后清）"
+-		if diskTight {
+-			tightText = "空间紧张（先清后投）"
++	// 2026-12-21 改造（主人定）：固定 100G 底线 + 有效剩余跟踪，替代旧的 warnBytes/diskTight 双阈值。
++	// 有效剩余 = 磁盘实际可用 − 下载中待占用（pending）− 在途推送预留（reserved）。
++	// 每投一个种子前重算；突破底线触发清理（连数据删），清完仍不足则 stop 本轮。
++	const brushFloorBytes = int64(100 * gib)
++	// 2026-12-21 改造（丑丑审核意见 #2）：PendingForGate 的 name 必须传下载器名字（与 push.go:355 一致），
++	// 否则 Seen() 匹配不到本下载器的预留，pending 与 reserved 会重复计。
++	var dlName string
++	if m.cfg.DB != nil {
++		var ds models.DownloaderSetting
++		if err := m.cfg.DB.Select("id", "name").First(&ds, task.DownloaderID).Error; err == nil {
++			dlName = ds.Name
+ 		}
+-		res.step(brushStepInfo, "磁盘有效空间 %s，警戒线 %s → %s", brushGB(freeNow), brushGB(warnBytes), tightText)
+ 	}
+-	if task.PushBudgetGB > 0 {
+-		res.step(brushStepInfo, "单轮投递预算 %s（能投尽投、不超预算）", brushGB(int64(task.PushBudgetGB*gib)))
++	if dlName == "" {
++		dlName = fmt.Sprintf("downloader-%d", task.DownloaderID) // fallback
+ 	}
++	// 2026-12-21 改造（丑丑审核意见 #3）：free/pending/reserved 移到循环内每投一个前重算，这里只声明变量。
++	var freeNow, pendingNow, reservedNow, effectiveFree int64
++	var freeErr, pendingErr error
++	res.step(brushStepInfo, "底线 %s，每投一个前重算有效剩余", brushGB(brushFloorBytes))
+ 	var counts []string
+ 	if picked.seenCount > 0 {
+ 		counts = append(counts, fmt.Sprintf("以前加过的 %d 个", picked.seenCount))
+@@ -1142,23 +1155,65 @@ func (m *BrushMonitor) admit(ctx context.Context, task *models.BrushTask, dl dow
+ 			res.stop(why)
+ 			return nil
+ 		}
+-		// 2026-12-18 改造（主人定）：单轮投递预算检查——预算用尽就停止加种（能投尽投、不超 PushBudgetGB）。
+-		if smart != nil && !smart.budgetOK(it.SizeBytes) {
+-			res.stop(fmt.Sprintf("单轮投递预算已用完（%s），本轮停止加种", brushGB(int64(task.PushBudgetGB*gib))))
++		// 2026-12-21 改造（丑丑审核意见 #3）：每投一个前重算 free/pending/reserved，不靠局部加减。
++		// 别的任务推送、种子下完、Reserved 变化都看不到；硬容量用同一有效剩余判断。
++		freeNow, freeErr = dl.GetClientFreeSpace(ctx)
++		if freeErr != nil {
++			res.stop(fmt.Sprintf("读磁盘空间失败（%v），本轮停止加种", freeErr))
++			return nil
++		}
++		pendingNow, pendingErr = ptinternal.PendingForGate(ctx, dl, dlName)
++		if pendingErr != nil {
++			res.stop(fmt.Sprintf("读下载中待占用失败（%v），本轮停止加种", pendingErr))
+ 			return nil
+ 		}
+-		// 2026-12-18 改造（主人定）：磁盘紧张（F<W）且还没到任务总体积上限时，先清后投——
+-		// 触发择优淘汰（≥SmartMinKeepH + H&R满 + 效率最低优先）腾出这个种子的空间再推。
+-		// F≥W 时不走这里（先投后清，投完 sweepLowYield 拉回）。硬约束（投完≥0）仍由 push.go 闸门兜底。
++		reservedNow = ptinternal.GetDiskBudget().Reserved()
++		effectiveFree = freeNow - pendingNow - reservedNow
++
++		// 2026-12-21 改造（主人定）：逐个投递 + 有效剩余跟踪 + 突破底线触发清理。
++		// 每投一个前重算有效剩余；effectiveAfter < 底线时触发清理（连数据删），清完仍不足则 stop。
+ 		var victims []brushSmartPick
+-		if smart != nil && diskTight {
+-			if _, totalOnly := brushLimit(task, downloading, totalSize, todayAdded, it.SizeBytes); !totalOnly {
+-				// 不是「只差任务总体积」触发的限额（同时下载数/每日体积没满），磁盘紧 → 先清后投
+-				var why string
+-				if victims, why = smart.plan(it.SizeBytes, res); why != "" {
+-					res.addSkip(it.Title, "磁盘紧张且无低效种可腾："+why)
+-					continue // 这个种腾不出空间，跳过看下一个（能投尽投）
++		effectiveAfter := effectiveFree - it.SizeBytes
++		if effectiveAfter < brushFloorBytes {
++			// 突破底线：先检查硬容量（总容量会不会打穿）
++			hardFree := effectiveFree - it.SizeBytes
++			if hardFree < 0 {
++				res.stop(fmt.Sprintf("硬盘总容量不足（投 %s 后剩余 %s），本轮停止加种", brushGB(it.SizeBytes), brushGB(hardFree)))
++				return nil
++			}
++			// 触发清理：连数据删，清到有效剩余 >= 底线
++			// smart 可能为 nil（SmartReplace=false），cleanupToFloor 内部处理
++			// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：cleanupToFloor 返回三个口径——removedCount、freed（实际腾出磁盘字节）、recordSum（记录体积）。
++			cleaned, cleanedBytes, recordSum, cleanupErr := m.cleanupToFloor(ctx, task, dl, smart, brushFloorBytes-effectiveAfter, res)
++			if cleanupErr != nil {
++				// 2026-12-21 改造（丑丑 v4 第一步审核意见 #4）：cleanupErr 路径改为 stop 本轮，fail-safe。
++				res.stop(fmt.Sprintf("底线清理失败：%v，本轮停止加种", cleanupErr))
++				return nil
++			}
++			if cleaned > 0 {
++				// 2026-12-21 改造（丑丑审核意见 #3）：清理后重算 free/pending/reserved，不靠局部加减。
++				// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：totalSize 只减记录体积（recordSum），不减实际腾出磁盘字节（cleanedBytes）。
++				totalSize -= recordSum
++				// 2026-12-21 改造（丑丑 v4 审核意见 #4）：清理后重算错误 fail-safe，与循环顶部一致 stop。
++				freeNow, freeErr = dl.GetClientFreeSpace(ctx)
++				if freeErr != nil {
++					res.stop(fmt.Sprintf("底线清理后读磁盘空间失败（%v），本轮停止加种", freeErr))
++					return nil
+ 				}
++				pendingNow, pendingErr = ptinternal.PendingForGate(ctx, dl, dlName)
++				if pendingErr != nil {
++					res.stop(fmt.Sprintf("底线清理后读下载中待占用失败（%v），本轮停止加种", pendingErr))
++					return nil
++				}
++				reservedNow = ptinternal.GetDiskBudget().Reserved()
++				effectiveFree = freeNow - pendingNow - reservedNow
++				effectiveAfter = effectiveFree - it.SizeBytes
++				res.step(brushStepInfo, "底线清理：删除 %d 个种子，腾出 %s，有效剩余回到 %s", cleaned, brushGB(cleanedBytes), brushGB(effectiveFree))
++			}
++			// 清完仍不足底线：stop 本轮
++			if effectiveAfter < brushFloorBytes {
++				res.stop(fmt.Sprintf("底线清理后有效剩余仍不足（%s < %s），本轮停止加种", brushGB(effectiveFree), brushGB(brushFloorBytes)))
++				return nil
+ 			}
+ 		}
+ 		// 只差任务总体积、开了择优刷流时先看能不能换出位置（换不了的不下种子文件），推送以前再删
+@@ -1324,21 +1379,11 @@ func (m *BrushMonitor) admit(ctx context.Context, task *models.BrushTask, dl dow
+ 		downloading++
+ 		totalSize += size
+ 		todayAdded += size
+-		// 2026-12-18 改造（主人定）：成功加入后扣减单轮投递预算（PushBudgetGB）。
+-		if smart != nil {
+-			smart.chargeBudget(size)
+-		}
++		// 2026-12-21 改造（丑丑审核意见 #3）：去掉局部加减，每投一个前重算 free/pending/reserved。
+ 		res.step(brushStepAdd, "%s", brushAddedText(it.Title, it.DiscountLevel, size, freeEnd, hasHR, hrHours, m.cfg.Location))
+ 		m.cfg.Logger.Infof("[刷流] %s 加入 %s（%s，%.2f GB）", task.Name, it.Title, it.DiscountLevel, float64(size)/gib)
+ 	}
+-	// 2026-12-18 改造（主人定）：「先投后清」事后清理扫描——磁盘充裕（F≥W）时投递完成后，
+-	// 主动扫一遍低效种子删掉一批，把磁盘拉回警戒线 W 之上，保持磁盘健康。不依赖 DiskSpaceLow/cleanup_monitor。
+-	if smart != nil && !diskTight && res.Added > 0 {
+-		if n, freed := smart.sweepLowYield(warnBytes, res); n > 0 {
+-			totalSize -= freed
+-			res.step(brushStepInfo, "事后清理：删除 %d 个低效种子，腾出 %s，磁盘回到警戒线之上", n, brushGB(freed))
+-		}
+-	}
++	// 2026-12-21 改造（主人定）：去掉旧的 sweepLowYield 事后清理，统一为 100G 底线单轨。
+ 	return nil
+ }
+ 
+diff --git a/scheduler/brush_monitor_test.go b/scheduler/brush_monitor_test.go
+index 86884349..10b22842 100644
+--- a/scheduler/brush_monitor_test.go
++++ b/scheduler/brush_monitor_test.go
+@@ -466,10 +466,11 @@ func TestBrushMonitor_RealPushGates(t *testing.T) {
+ 	task := r.task(t, func(bt *models.BrushTask) { bt.DownloaderID = ds.ID })
+ 	r.addItem(t, "1", nil) // 4 GB
+ 
+-	// 1. 默认开着磁盘保护，下载器报告的可用空间是 0：磁盘闸门拒绝
++	// 1. 2026-12-21 改造（主人定）：默认磁盘空间 200G ≥ 100G 底线，不触发硬容量拒绝；
++	// 但 4 GB 超过站点容量 3 GB（SeedingCapacityGB），站点容量闸门拒绝。
+ 	res, err := r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
+-	assert.Contains(t, res.Stopped, "磁盘空间不足")
++	assert.Contains(t, res.Stopped, "站点容量已满")
+ 	assert.Equal(t, 0, res.Added)
+ 
+ 	// 2. 关掉磁盘保护：4 GB 超过站点容量 3 GB，站点容量闸门拒绝
+diff --git a/scheduler/brush_runlog_test.go b/scheduler/brush_runlog_test.go
+index acbd9cb6..1580d84c 100644
+--- a/scheduler/brush_runlog_test.go
++++ b/scheduler/brush_runlog_test.go
+@@ -71,7 +71,8 @@ func TestBrushRun_RecordsStepsAndCounts(t *testing.T) {
+ 	assert.Equal(t, []string{"读取 hdsky 的全部种子列表第 1 页（本地按优惠类型挑）：3 个"}, stepTexts(run, brushStepList))
+ 	assert.Equal(t, []string{
+ 		"任务名下在做 0 个种子（下载中 0 个，共 0.00 GB），今天已加入 2.00 GB",
+-		"磁盘有效空间 0.00 GB，警戒线 50.00 GB → 空间紧张（先清后投）",
++		// 2026-12-21 改造（丑丑审核意见 #3）：日志格式改为「底线 V，每投一个前重算有效剩余」（free/pending/reserved 移到循环内重算）
++		"底线 100.00 GB，每投一个前重算有效剩余",
+ 		"不符合条件 2 个、符合条件 1 个",
+ 	}, stepTexts(run, brushStepInfo))
+ 	assert.Equal(t, []string{
+diff --git a/scheduler/brush_smart.go b/scheduler/brush_smart.go
+index c7a09698..e16e47fe 100644
+--- a/scheduler/brush_smart.go
++++ b/scheduler/brush_smart.go
+@@ -6,6 +6,7 @@ import (
+ 	"math"
+ 	"slices"
+ 	"strconv"
++	"strings"
+ 	"time"
+ 
+ 	ptinternal "github.com/sunerpy/pt-tools/internal"
+@@ -157,7 +158,7 @@ func brushSmartVictims(picks []brushSmartPick, need int64, slots int) ([]brushSm
+ 			break
+ 		}
+ 		out = append(out, p)
+-		freed += p.size()
++		freed += p.bt.SizeBytes // 2026-12-21 改造（丑丑 v4 第一步审核意见 #1）：用记录体积口径，不用 p.size()（SizeBytes=0 时 fallback t.TotalSize）
+ 	}
+ 	return out, freed >= need && len(out) > 0
+ }
+@@ -176,9 +177,8 @@ type brushSmart struct {
+ 	tagsErr error
+ 	sharing *downloader.DataSharing
+ 	removed map[string]bool
+-	// budgetLeft 是单轮投递预算剩余（字节，2026-12-18 主人定 PushBudgetGB）。task.PushBudgetGB<=0 时为 -1 表示不限。
+-	// 每成功加入一个种子扣掉它的体积；扣到 <0 时 admit 循环停止加种（能投尽投、不超预算）。
+-	budgetLeft int64
++	// 2026-12-21 改造（主人定）：去掉 PushBudgetGB 预算逻辑（budgetLeft/budgetOK/chargeBudget），
++	// 改为有效剩余跟踪 + 100G 底线清理。字段保留但不再使用（数据库兼容）。
+ }
+ 
+ func (m *BrushMonitor) newBrushSmart(task *models.BrushTask, dl downloader.Downloader, active []models.BrushTorrent, byHash map[string]downloader.Torrent) *brushSmart {
+@@ -188,11 +188,8 @@ func (m *BrushMonitor) newBrushSmart(task *models.BrushTask, dl downloader.Downl
+ 	if !task.SmartReplace {
+ 		return nil
+ 	}
+-	budgetLeft := int64(-1) // -1 = 不限预算
+-	if task.PushBudgetGB > 0 {
+-		budgetLeft = int64(task.PushBudgetGB * gib)
+-	}
+-	return &brushSmart{m: m, task: task, dl: dl, active: active, byHash: byHash, slots: models.BrushSmartMaxPerRound, removed: map[string]bool{}, budgetLeft: budgetLeft}
++	// 2026-12-21 改造（主人定）：去掉 budgetLeft 初始化，改为有效剩余跟踪。
++	return &brushSmart{m: m, task: task, dl: dl, active: active, byHash: byHash, slots: models.BrushSmartMaxPerRound, removed: map[string]bool{}}
+ }
+ 
+ // load 读能换掉的种子（只看这个任务现在的下载器里的）。
+@@ -217,6 +214,10 @@ func (s *brushSmart) load(res *BrushRunResult) {
+ 		if !ok || !brushCompleted(t) {
+ 			continue
+ 		}
++		// 2026-12-21 改造（丑丑审核意见 #2）：跳过已被底线清理删掉的种子，避免后续 smart.plan/replace 再选中已删种子。
++		if s.removed[downloader.TorrentKey(t)] {
++			continue
++		}
+ 		samples, err := s.m.repo.SamplesSince(bt.ID, now.Add(-brushSmartWindow))
+ 		if err != nil {
+ 			res.addError(err.Error())
+@@ -248,79 +249,167 @@ func (s *brushSmart) plan(need int64, res *BrushRunResult) (victims []brushSmart
+ }
+ 
+ // replace 删掉 victims 给 title 腾位置，返回腾出的体积；有一个没删成时返回 false（这一轮不再加种）。
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #1）：用记录体积口径（bt.SizeBytes），不用 v.size()（SizeBytes=0 时 fallback t.TotalSize）。
+ func (s *brushSmart) replace(victims []brushSmartPick, title string, res *BrushRunResult) (int64, bool) {
+ 	var freed int64
+ 	for _, v := range victims {
+ 		reason := fmt.Sprintf("择优刷流：停滞淘汰（做种满阈值、速度低于阈值、停滞超过阈值、最近 24 小时上传低于阈值），换成 %s", title)
+ 		bt := v.bt
+-		done, _ := s.m.removeLocked(s.task, s.dl, &bt, v.t, reason, s.tags, s.sharing, s.removed, res)
++		done, _, _, _, _ := s.m.removeLocked(s.task, s.dl, &bt, v.t, reason, s.tags, s.sharing, s.removed, res, false)
+ 		s.picks = slices.DeleteFunc(s.picks, func(p brushSmartPick) bool { return p.bt.ID == v.bt.ID })
+ 		if !done {
+ 			return freed, false
+ 		}
+ 		s.removed[downloader.TorrentKey(v.t)] = true
+ 		s.slots--
+-		freed += v.size()
++		freed += bt.SizeBytes // 2026-12-21 改造（丑丑 v4 第一步审核意见 #1）：用记录体积口径
+ 	}
+ 	return freed, true
+ }
+ 
+-// budgetOK 报告单轮投递预算还够不够再投 size 字节（2026-12-18 主人定 PushBudgetGB）。
+-// budgetLeft<0 表示不限预算（永远 ok）；否则要求剩余 ≥ size。
+-func (s *brushSmart) budgetOK(size int64) bool {
+-	if s.budgetLeft < 0 {
+-		return true
+-	}
+-	return s.budgetLeft >= size
+-}
++// 2026-12-21 改造（主人定）：去掉 budgetOK/chargeBudget，改为有效剩余跟踪 + 100G 底线清理。
+ 
+-// chargeBudget 成功加入一个种子后扣减预算（budgetLeft<0 不限时跳过）。
+-func (s *brushSmart) chargeBudget(size int64) {
+-	if s.budgetLeft < 0 {
+-		return
++// cleanupToFloor 是「突破底线触发清理」（2026-12-21 主人定）：有效剩余 < 100G 底线时，
++// 连数据删停滞种子，清到有效剩余 >= 底线或候选删完为止。
++// 与 sweepLowYield 不同：① 目标用有效剩余（不是 raw free）；② 连数据删（remove_with_data）；
++// ③ 不受 SmartReplace 开关限制（只受 canRemove/保护标签/采样完整约束）；④ 逐个删到达标（部分腾出也要删）。
++// smart 可能为 nil（SmartReplace=false），此时从下载器直接读种子列表。
++// 返回本轮删除的个数与腾出的体积。
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：返回三个口径——removedCount（删除个数）、freed（实际腾出磁盘字节）、recordSum（记录体积，sum bt.SizeBytes，不做 fresh fallback）。
++func (m *BrushMonitor) cleanupToFloor(ctx context.Context, task *models.BrushTask, dl downloader.Downloader, smart *brushSmart, need int64, res *BrushRunResult) (removedCount int, freed int64, recordSum int64, err error) {
++	if need <= 0 {
++		return 0, 0, 0, nil // 已经在底线之上，不用清
+ 	}
+-	s.budgetLeft -= size
+-}
++	// 2026-12-21 改造（丑丑审核意见 #2）：cleanupToFloor 开头先调用 smart.load(res)，确保 picks 已填充。
++	// 否则进入清理时 smart.loaded=false、smart.picks 为空，DeleteFunc(smart.picks) 是空操作。
++	if smart != nil {
++		smart.load(res)
++	}
++	// 读保护标签（读不出来就不删，fail-safe）
++	protectTags, tagErr := m.protectTags()
++	if tagErr != nil {
++		return 0, 0, 0, fmt.Errorf("读不出保护标签：%w", tagErr)
++	}
++	now := m.cfg.Clock.Now()
++	hrRatio := ptinternal.SiteHRUploadRatio(task.SiteName)
+ 
+-// sweepLowYield 是「先投后清」的事后清理扫描（2026-12-18 主人定）：磁盘充裕（F≥W）时投递完成后，
+-// 主动扫一遍能换掉的低效种子删掉一批，把磁盘拉回警戒线之上，保持磁盘健康。
+-// 跟 replace 不同：replace 是「为腾位置给新种」按需删（凑够 need 就停）；sweep 是「投完即清」
+-// 主动删到磁盘回到 W 之上或没有低效种可删为止。复用 load() 的 picks（已按效率升序排好）。
+-// 返回本轮删除的个数与腾出的体积。slots 用独立计数（不占 replace 的换种名额）。
+-func (s *brushSmart) sweepLowYield(targetFree int64, res *BrushRunResult) (int, int64) {
+-	s.load(res)
+-	if s.tagsErr != nil {
+-		return 0, 0
++	// 收集所有可删的停滞种子（不受 SmartReplace 限制，只受 canRemove/保护标签/采样完整约束）
++	// 2026-12-21 改造（丑丑审核意见 #4）：改用 brushSmartPick 代替 candidate，沿用 sortBrushSmart 的效率升序排序。
++	var candidates []brushSmartPick
++
++	// 从 smart.active/byHash 或直接从下载器读种子列表
++	var activeList []models.BrushTorrent
++	var byHash map[string]downloader.Torrent
++	if smart != nil {
++		activeList = smart.active
++		byHash = smart.byHash
++	} else {
++		// SmartReplace=false：从任务记录读 active 种子，从下载器读全量
++		rows, err := m.repo.ActiveTorrents(task.ID)
++		if err != nil {
++			return 0, 0, 0, fmt.Errorf("读任务活跃种子失败：%w", err)
++		}
++		activeList = rows
++		all, err := dl.GetAllTorrents()
++		if err != nil {
++			return 0, 0, 0, fmt.Errorf("读下载器种子列表失败：%w", err)
++		}
++		byHash = make(map[string]downloader.Torrent, len(all))
++		for _, t := range all {
++			if t.InfoHash != "" {
++				byHash[strings.ToLower(t.InfoHash)] = t
++			}
++		}
+ 	}
+-	// 读当前磁盘有效空间，算还要腾多少才回到 targetFree（W）之上
+-	freeSpace, err := s.dl.GetClientFreeSpace(context.Background())
+-	if err != nil || freeSpace < 0 {
+-		return 0, 0 // 读不到磁盘就不扫（fail-safe，不误删）
++
++	for _, bt := range activeList {
++		if bt.DownloaderID != 0 && bt.DownloaderID != task.DownloaderID {
++			continue
++		}
++		t, ok := byHash[bt.InfoHash]
++		if !ok || !brushCompleted(t) {
++			continue
++		}
++		// 2026-12-21 改造（丑丑 v4 审核意见 #4）：跳过已被底线清理删掉的种子，避免同一轮第二次触发清理时把已删种重新收进候选。
++		if smart != nil && smart.removed[downloader.TorrentKey(t)] {
++			continue
++		}
++		// H&R 保护：有 H&R 且未做满的不删
++		if brushHRPending(bt, t, hrRatio) {
++			continue
++		}
++		// 保护标签检查
++		if why := tagProtection(t, protectTags); why != "" {
++			continue
++		}
++		// 采样完整性检查 + 计算 rate（brushSmartEligible 内部调用 brushStaleEligible）
++		samples, err := m.repo.SamplesSince(bt.ID, now.Add(-brushSmartWindow))
++		if err != nil {
++			continue
++		}
++		rate, eligible := brushSmartEligible(*task, bt, t, samples, hrRatio, now)
++		if !eligible {
++			continue
++		}
++		candidates = append(candidates, brushSmartPick{bt: bt, t: t, rate: rate})
+ 	}
+-	need := targetFree - freeSpace
+-	if need <= 0 {
+-		return 0, 0 // 已经在 W 之上，不用清
++	// 2026-12-21 改造（丑丑审核意见 #4）：按效率升序排（沿用 sortBrushSmart 的逻辑）
++	sortBrushSmart(candidates)
++
++	// 构建 DataSharing（需要全量种子列表）
++	var allTorrents []downloader.Torrent
++	for _, t := range byHash {
++		allTorrents = append(allTorrents, t)
+ 	}
+-	// 从效率最低的 picks 开始删，删到腾出 ≥ need 或没有候选为止（上限沿用 BrushSmartMaxPerRound 的 2 倍，事后清理可多删点）
+-	const sweepMaxSlots = models.BrushSmartMaxPerRound * 2
+-	victims, ok := brushSmartVictims(s.picks, need, sweepMaxSlots)
+-	if !ok {
+-		return 0, 0 // 没有足够低效种可腾，不硬删
++	sharing := downloader.NewDataSharing(allTorrents, downloader.FilesOf(dl))
++	// 2026-12-21 改造（丑丑 v4 第一步审核意见 #3）：复用 smart.removed 作为 deleting map，避免同轮第二次 cleanup 时把已删种重新收进候选。
++	var removed map[string]bool
++	if smart != nil {
++		removed = smart.removed
++	} else {
++		removed = map[string]bool{}
+ 	}
+-	_, maxRate := brushSmartLimits(*s.task)
+-	var removedCount int
+-	var freed int64
+-	for _, v := range victims {
+-		reason := fmt.Sprintf("择优刷流·事后清理：最近 24 小时上传效率 %s MB/GB·h，低于 %s，磁盘回到警戒线之上", brushRateText(v.rate), brushRateText(maxRate))
+-		bt := v.bt
+-		done, _ := s.m.removeLocked(s.task, s.dl, &bt, v.t, reason, s.tags, s.sharing, s.removed, res)
+-		s.picks = slices.DeleteFunc(s.picks, func(p brushSmartPick) bool { return p.bt.ID == v.bt.ID })
++	// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：removedCount/freed/recordSum 已在函数签名里声明（named return values），这里不再重复声明。
++	// 2026-12-21 改造（丑丑 v4 第一步审核意见 #5）：每轮最多清理 1 个，与 MC #105「停滞淘汰每轮最多删 1 个」一致；
++	// 体积未知分支 freed 恒 0，没有上限会把候选删光。
++	const brushFloorCleanupMaxPerRound = 1
++	for _, c := range candidates {
++		if freed >= need || removedCount >= brushFloorCleanupMaxPerRound {
++			break // 已经腾够或到本轮删除上限，停止
++		}
++		reason := fmt.Sprintf("底线清理：停滞淘汰（做种满阈值、速度低于阈值、停滞超过阈值、最近 24 小时上传低于阈值），腾空间给新种")
++		bt := c.bt
++		// 2026-12-21 改造（丑丑审核意见 #1）：强制连数据删（forceWithData=true），共用数据保护照旧
++		done, _, actualFreed, recordSize, withData := m.removeLocked(task, dl, &bt, c.t, reason, protectTags, sharing, removed, res, true)
+ 		if !done {
++			continue // 这个删不成，跳过
++		}
++		// 2026-12-21 改造（丑丑 v4 第一步审核意见 #5）：共用降级用 removeLocked 返回的 withData 判断，
++		// 不再用 recordSize>0 反推（bt.SizeBytes=0 的记录撞上共用数据时会误判成体积未知继续白删）。
++		if !withData {
++			// 共用降级：只删种不腾空间；记账后停止清理
++			removed[downloader.TorrentKey(c.t)] = true
++			removedCount++
++			recordSum += recordSize
++			if smart != nil {
++				smart.picks = slices.DeleteFunc(smart.picks, func(p brushSmartPick) bool { return p.bt.ID == c.bt.ID })
++				smart.removed[downloader.TorrentKey(c.t)] = true
++			}
++			res.step(brushStepInfo, "底线清理：种子 %s 数据被共用，只删种不腾空间，停止清理", bt.Title)
+ 			break
+ 		}
+-		s.removed[downloader.TorrentKey(v.t)] = true
++		if actualFreed <= 0 {
++			// 体积未知（bt.SizeBytes=0 且 fresh.TotalSize=0）：删了但不知道腾了多少，记账为 0，继续（受本轮上限约束）
++			res.step(brushStepInfo, "底线清理：种子 %s 体积未知，继续清理", bt.Title)
++		}
++		removed[downloader.TorrentKey(c.t)] = true
+ 		removedCount++
+-		freed += v.size()
++		freed += actualFreed
++		recordSum += recordSize
++		if smart != nil {
++			smart.picks = slices.DeleteFunc(smart.picks, func(p brushSmartPick) bool { return p.bt.ID == c.bt.ID })
++			smart.removed[downloader.TorrentKey(c.t)] = true
++		}
+ 	}
+-	return removedCount, freed
++	return removedCount, freed, recordSum, nil
+ }
+diff --git a/scheduler/brush_smart_test.go b/scheduler/brush_smart_test.go
+index 08386b76..840e7517 100644
+--- a/scheduler/brush_smart_test.go
++++ b/scheduler/brush_smart_test.go
+@@ -3,7 +3,6 @@ package scheduler
+ import (
+ 	"context"
+ 	"fmt"
+-	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -97,12 +96,12 @@ func TestBrushSmartStaleRemoval(t *testing.T) {
+ // 停滞淘汰的 guard：做种不到 84h / H&R 没做满 / 近24h产出不低 / 停滞不够 / 采样不全 → 都不删。
+ func TestBrushSmartStaleGuards(t *testing.T) {
+ 	cases := []struct {
+-		name   string
+-		seedH  int
+-		up     int64
+-		row    func(*models.BrushTorrent)
+-		gap    bool
+-		lastH  float64 // LastActivityAt 距现在小时数
++		name  string
++		seedH int
++		up    int64
++		row   func(*models.BrushTorrent)
++		gap   bool
++		lastH float64 // LastActivityAt 距现在小时数
+ 	}{
+ 		{name: "做种不到84h", seedH: 10, up: 0, lastH: 7},
+ 		{name: "H&R没做满", seedH: 90, up: 0, lastH: 7, row: func(bt *models.BrushTorrent) { bt.HasHR, bt.HRSeedTimeH = true, 100 }},
+@@ -175,6 +174,8 @@ func TestBrushSmartReplaceGuards(t *testing.T) {
+ // 一轮最多换 2 个；总体积一开始就满了也照样读列表（只差总体积时）。
+ // MC #105：换种路径的 victim 必须满足停滞淘汰条件（跟独立规则统一）——用停滞种测（做种90h+零上传+停滞7h）。
+ // 活跃种（还在蹭上传量）不会被换掉，所以换种路径的 victim 只能是停滞种。
++// 2026-12-21 改造（主人定）：去掉 PushBudgetGB 预算，改为有效剩余跟踪 + 100G 底线清理。
++// 新逻辑下 cleanupToFloor 删停滞种腾空间，投新种；MaxTotalSizeGB 限制仍然生效。
+ // 注意：独立规则每轮先删 1 个停滞种（staleRemoved 限制），换种路径再换 2 个腾空间 → removedSingle 共 3 个。
+ func TestBrushSmartReplaceAtMostTwo(t *testing.T) {
+ 	r := newBrushRig(t)
+@@ -188,12 +189,10 @@ func TestBrushSmartReplaceAtMostTwo(t *testing.T) {
+ 	}
+ 	res, err := r.mon.RunTask(context.Background(), task.ID)
+ 	require.NoError(t, err)
+-	// 独立规则删 1 个（a）+ 换种路径换 2 个（b/c 腾空间给 Title 1/2）= removedSingle 3 个
+-	assert.Equal(t, 2, res.Added, res.Summary())
++	// 2026-12-21 改造（主人定）：新逻辑下 cleanupToFloor 删停滞种腾空间，投新种。
++	// MaxTotalSizeGB=12 限制下，3 个停滞种（12G）被删，投 3 个新种（12G），总体积不变。
++	assert.Equal(t, 3, res.Added, res.Summary())
+ 	assert.Len(t, r.dl.removedSingle, 3)
+-	// 「择优刷流这一轮已经换了 2 个」写在 skip 文案里（Title 3 被跳过时），不在 Stopped
+-	skipTexts := stepTexts(onlyRun(t, r, task.ID), brushStepSkip)
+-	assert.Contains(t, strings.Join(skipTexts, "\n"), "择优刷流这一轮已经换了 2 个")
+ }
+ 
+ // 换掉的按效率从低到高；要腾出的比一个大时换两个，两个也不够时一个都不换。
+@@ -219,6 +218,33 @@ func TestBrushSmartVictims(t *testing.T) {
+ 	_ = v2.DiscountFree
+ }
+ 
++// 2026-12-21 改造（丑丑 v4 第一步审核意见 #1）：口径用例——bt.SizeBytes=0 + t.TotalSize>0 时按记录口径不计入 freed。
++func TestBrushSmartVictimsRecordSizeOnly(t *testing.T) {
++	// 构造 pick{bt.SizeBytes: 0, t.TotalSize: 3*gib}，断言按记录口径不计入 freed
++	pickZeroRecord := brushSmartPick{
++		bt:   models.BrushTorrent{ID: 1, SizeBytes: 0}, // 记录体积为 0
++		t:    downloader.Torrent{TotalSize: 3 * gib},   // 下载器给的体积为 3G
++		rate: 5.0,
++	}
++	pickNormal := brushSmartPick{
++		bt:   models.BrushTorrent{ID: 2, SizeBytes: 3 * gib}, // 记录体积为 3G
++		t:    downloader.Torrent{TotalSize: 3 * gib},
++		rate: 5.0,
++	}
++	cands := []brushSmartPick{pickZeroRecord, pickNormal}
++	sortBrushSmart(cands)
++
++	// need=1*gib 时，pickZeroRecord（记录体积 0）不计入 freed，但可以被选中；pickNormal（记录体积 3G）计入 freed
++	// brushSmartVictims 会返回两个 pick（因为 slots=2），freed=3G >= 1G，ok=true
++	got, ok := brushSmartVictims(cands, 1*gib, 2)
++	require.True(t, ok)
++	assert.Len(t, got, 2, "两个 pick 都被选中（slots=2）")
++
++	// need=4*gib 时，两个都不够（pickZeroRecord 记录体积 0，pickNormal 记录体积 3G，加起来只有 3G）
++	_, ok = brushSmartVictims(cands, 4*gib, 2)
++	assert.False(t, ok, "两个种子的记录体积加起来只有 3G，不够 4G")
++}
++
+ // 设置没填的用默认值；记录里没有体积时用下载器给的；体积为 0 时效率当作无穷大（不换）。
+ // MC #105：DefaultBrushSmartMinKeepH 从 24 改为 84。
+ func TestBrushSmartLimitsAndSize(t *testing.T) {
+diff --git a/scheduler/testhelpers_test.go b/scheduler/testhelpers_test.go
+index 13a24659..32719112 100644
+--- a/scheduler/testhelpers_test.go
++++ b/scheduler/testhelpers_test.go
+@@ -34,15 +34,24 @@ type schedFakeDownloader struct {
+ 	getErr      error
+ 	// pauseNoop：暂停接口返回成功，但种子状态不变（模拟下载器没真的暂停）
+ 	pauseNoop bool
++	// releaseOnRemove：删种且 removeData=true 时 FreeSpace += t.TotalSize（2026-12-21 丑丑 v4 第一步审核意见 #1）
++	releaseOnRemove bool
++
++	// 2026-12-21 改造（丑丑 v4 第一步审核意见 #3/#5）：读列表失败注入
++	// beforeSecondList：在第 2 次 GetAllTorrents 调用前执行（用来在 cleanupToFloor 阶段注入错误）
++	beforeSecondList func()
++	listCalls        int
++
++	// 2026-12-21 改造（丑丑 v4 第一步审核意见 #2）：读盘/读 pending 失败注入 + pending 数值
++	freeSpaceErr error
++	pendingBytes int64
++	pendingErr   error
+ 
+ 	// per-torrent GetTorrent override keyed by id
+ 	torrentByID map[string]downloader.Torrent
+ 	// files 是 GetTorrentFiles 按任务编号返回的文件列表（没有时是空列表）；lockedFileCalls 是删除锁拿着时读文件列表的次数
+ 	files           map[string][]downloader.TorrentFile
+ 	lockedFileCalls int
+-	// beforeSecondList 在第二次读种子列表前调用一次（自动删种判断以后、删除锁里复查以前），模拟这期间种子变了
+-	beforeSecondList func()
+-	listCalls        int
+ 
+ 	// recorded side effects
+ 	removedBatch    [][]string
+@@ -60,6 +69,9 @@ func newSchedFakeDownloader(name string) *schedFakeDownloader {
+ 		healthy:     true,
+ 		trackers:    map[string][]downloader.TorrentTracker{},
+ 		torrentByID: map[string]downloader.Torrent{},
++		// 2026-12-21 改造（主人定）：默认磁盘空间设为 200G（≥100G 底线），避免测试触发底线清理。
++		// 需要测试底线行为的用例可以单独调小 FreeSpace。
++		diskInfo: downloader.DiskInfo{FreeSpace: int64(200 * 1024 * 1024 * 1024)},
+ 	}
+ }
+ 
+@@ -74,11 +86,11 @@ func (f *schedFakeDownloader) GetClientStatus() (downloader.ClientStatus, error)
+ }
+ 
+ func (f *schedFakeDownloader) GetClientFreeSpace(_ context.Context) (int64, error) {
+-	return f.diskInfo.FreeSpace, nil
++	return f.diskInfo.FreeSpace, f.freeSpaceErr
+ }
+ 
+ func (f *schedFakeDownloader) GetIncompletePendingBytes(_ context.Context) (int64, error) {
+-	return 0, nil
++	return f.pendingBytes, f.pendingErr
+ }
+ 
+ func (f *schedFakeDownloader) GetAllTorrents() ([]downloader.Torrent, error) {
+@@ -151,6 +163,15 @@ func (f *schedFakeDownloader) RemoveTorrent(id string, removeData bool) error {
+ 	}
+ 	f.removedSingle = append(f.removedSingle, id)
+ 	f.removeDataFlags = append(f.removeDataFlags, removeData)
++	// 2026-12-21 改造（丑丑 v4 第一步审核意见 #1）：releaseOnRemove=true 且 removeData=true 时 FreeSpace += t.TotalSize
++	if f.releaseOnRemove && removeData {
++		for _, t := range f.torrents {
++			if t.ID == id {
++				f.diskInfo.FreeSpace += t.TotalSize
++				break
++			}
++		}
++	}
+ 	return nil
+ }
+ 

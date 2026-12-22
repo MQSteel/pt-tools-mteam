@@ -8,13 +8,15 @@
 
 上游刷流是通用策略。在 M-Team 长期保种实践中遇到两类问题，做了针对性改造：
 
-### 1. 动态警戒线（磁盘闸门）
+### 1. 有效剩余跟踪 + cleanupToFloor（v4 改造）
 
 上游磁盘闸门是固定阈值，特化版改为动态模型：
 
-- **硬约束**：投完后的保种率不得低于 0（防掉分享率 / 防 H&R）
-- **PushBudgetGB 单轮预算**：刷流不一次性吃满全部上行带宽
-- **先投后清 / 先清后投**可切换：按磁盘压力调整清理与做种的顺序
+- **有效剩余跟踪**：`effectiveFree = freeNow - pendingNow - reservedNow`，每投一个种子前重算
+- **逐个投递**：按时间顺序一次投 1 个种子，不再用 PushBudgetGB 固定预算
+- **cleanupToFloor**：突破 100G 底线时触发清理，强制 withData=true，每轮最多删 1 个
+- **freed/recordSum 双口径**：freed=实际腾出磁盘字节（用 fresh fallback），recordSum=记录体积（sum bt.SizeBytes）
+- **共用降级 vs 体积未知**：用 removeLocked 返回的 withData 布尔区分，不再用 recordSize>0 反推
 
 ### 2. 停滞淘汰（stale elimination）
 
@@ -37,7 +39,10 @@ cd pt-tools
 # 2. 应用 M-Team 特化补丁（已验证可干净应用）
 git apply /path/to/pt-tools-mteam/patches/steel-mteam-brush.patch
 
-# 3. 用上游 Dockerfile 构建（多阶段：node 前端 + golang 后端）
+# 3. 应用 v4 投递逻辑改造补丁
+git apply /path/to/pt-tools-mteam/patches/brush_refactor_v4.patch
+
+# 4. 用上游 Dockerfile 构建（多阶段：node 前端 + golang 后端）
 #    国内网络可传镜像源加速：
 docker build \
   --build-arg BUILD_IMAGE=docker.m.daocloud.io/library/golang:1.26.12 \
@@ -45,7 +50,7 @@ docker build \
   --build-arg NODE_IMAGE=docker.m.daocloud.io/library/node:25.2.0-alpine \
   -t pt-tools-mteam:latest .
 
-# 4. 运行（Web UI 默认 8080 端口；数据持久化见 docs/DEPLOYMENT.md）
+# 5. 运行（Web UI 默认 8080 端口；数据持久化见 docs/DEPLOYMENT.md）
 docker run -d --name pt-tools -p 8080:8080 pt-tools-mteam:latest
 ```
 
@@ -55,8 +60,9 @@ docker run -d --name pt-tools -p 8080:8080 pt-tools-mteam:latest
 
 手头已有后端二进制（`dist/pt-tools-linux-amd64`）与前端产物（`web/static/dist`）时，可用本仓库 `Dockerfile.steel` 快速打包（Alpine 底座，容器内免编译）——这是我们自己部署迭代用的快速路径。
 
-## 改动文件清单（9 个文件，+395 / −117）
+## 改动文件清单
 
+### steel-mteam-brush.patch（基础补丁）
 | 文件 | 改动 |
 |---|---|
 | `scheduler/brush_smart.go` | +150 动态警戒线核心 |
@@ -65,6 +71,15 @@ docker run -d --name pt-tools -p 8080:8080 pt-tools-mteam:latest
 | `internal/push.go` | +29 预算 / 硬约束联动 |
 | `web/api_brush.go` | +28 API 参数透传 |
 | `.dockerignore` + 3 个测试文件 | 配套调整 |
+
+### brush_refactor_v4.patch（v4 投递逻辑改造）
+| 文件 | 改动 |
+|---|---|
+| `scheduler/brush_monitor.go` | 去掉 PushBudgetGB，改为有效剩余跟踪 + cleanupToFloor |
+| `scheduler/brush_smart.go` | cleanupToFloor 实现 + 每轮删除上限 1 + freed/recordSum 双口径 |
+| `scheduler/testhelpers_test.go` | 测试夹具补字段（freeSpaceErr / pendingBytes / pendingErr） |
+| `scheduler/brush_floor_cleanup_test.go` | a-h 场景测试 + 回归测试 + 变异自检 |
+| 其他测试文件 | 配套调整 |
 
 ## 上游与许可
 
